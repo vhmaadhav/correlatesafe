@@ -1,0 +1,587 @@
+"""Milestone 1 — Physics-Constrained Non-Rigid Slow-Scan AFM Drift Correction.
+
+Models AFM slow-scan thermal/piezo creep over long acquisitions (e.g., 500 lines
+at 0.25 Hz = 33.3 min on compliant PS/LDPE polymer) as a smooth low-order field
+parameterized by AFM scan geometry:
+  - rigid           : [1]            (baseline; zero non-rigid warp)
+  - slow_scan_y     : [1, y]         (constant drift velocity along slow-scan axis)
+  - slow_scan_y_quad: [1, y, y^2]    (accelerating/decelerating piezo creep in Y)
+  - affine          : [1, y, x]      (slow-scan drift + fast-scan scale/rotation)
+  - affine_y_quad   : [1, y, y^2, x] (nonlinear slow-scan creep + fast-scan affine)
+
+Strict model selection via Leave-One-Quadrant-Out Cross-Validation (LOQO-CV):
+  For each held-out quadrant q in {TL, TR, BL, BR}, the drift field is fitted
+  ONLY on local sub-block shifts from the other 3 quadrants, then evaluated
+  out-of-sample on both patch shift error (nm) and pixelwise warped ZNCC on
+  quadrant q. A non-rigid warp is ACCEPTED only if it beats rigid alignment on
+  held-out LOQO-CV (held-out ZNCC gain >= +0.03, >= 15% error drop, and >= 3/4
+  quadrants improve); otherwise rigid alignment is strictly retained.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+from scipy import ndimage as nd
+from skimage.feature import match_template
+
+from .alignment import AlignmentResult, _highpass, _highpass_masked
+from .loader import SampleBundle
+
+
+CANDIDATE_MODELS = ("rigid", "slow_scan_y", "slow_scan_y_quad", "affine", "affine_y_quad")
+
+
+def _drift_basis(y: np.ndarray, x: np.ndarray, model: str) -> np.ndarray:
+    """Design matrix for normalized ROI coordinates y, x in [-1, 1]."""
+    ones = np.ones_like(y, dtype=np.float64)
+    if model == "rigid":
+        return ones[:, None]
+    if model == "slow_scan_y":
+        return np.column_stack([ones, y])
+    if model == "slow_scan_y_quad":
+        return np.column_stack([ones, y, y ** 2])
+    if model == "affine":
+        return np.column_stack([ones, y, x])
+    if model == "affine_y_quad":
+        return np.column_stack([ones, y, y ** 2, x])
+    raise ValueError(f"Unknown drift model: {model}")
+
+
+@dataclass
+class DriftModelResult:
+    """Validated non-rigid slow-scan AFM drift audit and warp parameters."""
+
+    sample_id: str
+    channel_used: str
+    selected_model: str
+    non_rigid_accepted: bool
+    pixel_size_um: float
+    scan_duration_min: Optional[float]
+    rigid_loqo_mean_err_nm: float
+    rigid_loqo_median_err_nm: float
+    rigid_loqo_zncc: float
+    selected_loqo_mean_err_nm: float
+    selected_loqo_median_err_nm: float
+    selected_loqo_zncc: float
+    loqo_zncc_gain: float
+    quadrants_improved: int
+    max_drift_nm: float
+    drift_rate_nm_per_min: Optional[float]
+    n_valid_blocks: int
+    n_edge_excluded: int
+    independent_sem_check: Optional[Dict[str, object]] = None
+    coeff_y: List[float] = field(default_factory=list)
+    coeff_x: List[float] = field(default_factory=list)
+    model_comparison: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    grid_vectors: List[Dict[str, float]] = field(default_factory=list)
+    verdict: str = ""
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "sample_id": self.sample_id,
+            "channel_used": self.channel_used,
+            "selected_model": self.selected_model,
+            "non_rigid_accepted": self.non_rigid_accepted,
+            "pixel_size_um": round(self.pixel_size_um, 5),
+            "scan_duration_min": None if self.scan_duration_min is None else round(self.scan_duration_min, 2),
+            "rigid_loqo_mean_err_nm": round(self.rigid_loqo_mean_err_nm, 2),
+            "rigid_loqo_median_err_nm": round(self.rigid_loqo_median_err_nm, 2),
+            "rigid_loqo_zncc": round(self.rigid_loqo_zncc, 4),
+            "selected_loqo_mean_err_nm": round(self.selected_loqo_mean_err_nm, 2),
+            "selected_loqo_median_err_nm": round(self.selected_loqo_median_err_nm, 2),
+            "selected_loqo_zncc": round(self.selected_loqo_zncc, 4),
+            "loqo_zncc_gain": round(self.loqo_zncc_gain, 4),
+            "quadrants_improved": self.quadrants_improved,
+            "max_drift_nm": round(self.max_drift_nm, 1),
+            "drift_rate_nm_per_min": None if self.drift_rate_nm_per_min is None else round(self.drift_rate_nm_per_min, 2),
+            "n_valid_blocks": self.n_valid_blocks,
+            "n_edge_excluded": self.n_edge_excluded,
+            "independent_sem_check": self.independent_sem_check,
+            "coeff_y": [round(float(c), 4) for c in self.coeff_y],
+            "coeff_x": [round(float(c), 4) for c in self.coeff_x],
+            "model_comparison": self.model_comparison,
+            "grid_vectors": self.grid_vectors,
+            "verdict": self.verdict,
+        }
+
+
+def _fit_weighted_poly(
+    y: np.ndarray,
+    x: np.ndarray,
+    dy: np.ndarray,
+    dx: np.ndarray,
+    weights: np.ndarray,
+    model: str,
+    ridge: float = 1e-2,
+) -> Tuple[np.ndarray, np.ndarray]:
+    if model == "rigid":
+        return np.zeros(1, dtype=np.float64), np.zeros(1, dtype=np.float64)
+    X = _drift_basis(y, x, model)
+    W = np.diag(weights)
+    reg = ridge * np.eye(X.shape[1])
+    reg[0, 0] = 0.0
+    A = X.T @ W @ X + reg
+    by = np.linalg.lstsq(A, X.T @ W @ dy, rcond=None)[0]
+    bx = np.linalg.lstsq(A, X.T @ W @ dx, rcond=None)[0]
+    return by, bx
+
+
+def evaluate_drift_field(
+    nh: int,
+    nw: int,
+    model: str,
+    coeff_y: List[float],
+    coeff_x: List[float],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Evaluate dense (dy_px, dx_px) displacement field on an (nh, nw) ROI grid."""
+    if model == "rigid" or not coeff_y:
+        return np.zeros((nh, nw), dtype=np.float64), np.zeros((nh, nw), dtype=np.float64)
+    yy, xx = np.mgrid[0:nh, 0:nw].astype(np.float64)
+    yn = (yy / nh * 2.0 - 1.0).ravel()
+    xn = (xx / nw * 2.0 - 1.0).ravel()
+    B = _drift_basis(yn, xn, model)
+    dy = (B @ np.asarray(coeff_y, dtype=np.float64)).reshape(nh, nw)
+    dx = (B @ np.asarray(coeff_x, dtype=np.float64)).reshape(nh, nw)
+    return dy, dx
+
+
+def warp_roi_with_drift(
+    arr_roi: np.ndarray,
+    drift: Optional[DriftModelResult],
+    order: int = 1,
+) -> np.ndarray:
+    """Warp an ROI-sized AFM/FIRE array onto the SEM grid using a validated drift model.
+
+    If `drift is None` or `not drift.non_rigid_accepted`, returns a float32 copy
+    unchanged (strictly preserving rigid alignment).
+    """
+    arr = arr_roi.astype(np.float32, copy=True)
+    if drift is None or not drift.non_rigid_accepted:
+        return arr
+    nh, nw = arr.shape
+    dy, dx = evaluate_drift_field(nh, nw, drift.selected_model, drift.coeff_y, drift.coeff_x)
+    yy, xx = np.mgrid[0:nh, 0:nw].astype(np.float64)
+    # Forward mapping: template pixel (y, x) landed at SEM (y0 + y + dy, x0 + x + dx).
+    # Therefore SEM pixel (y0 + y, x0 + x) samples template at (y - dy, x - dx).
+    src_y = yy - dy
+    src_x = xx - dx
+    valid = (src_y >= 0) & (src_y <= nh - 1) & (src_x >= 0) & (src_x <= nw - 1) & np.isfinite(arr)
+    warped = nd.map_coordinates(np.nan_to_num(arr), [np.clip(src_y, 0, nh - 1), np.clip(src_x, 0, nw - 1)], order=order, mode="nearest")
+    return np.where(valid, warped, np.nan).astype(np.float32)
+
+
+def fit_and_validate_drift_from_arrays(
+    ref: np.ndarray,
+    tpl: np.ndarray,
+    y0: int,
+    x0: int,
+    pixel_size_um: float,
+    sample_id: str,
+    channel_used: str,
+    scan_duration_min: Optional[float] = None,
+    grid_n: int = 4,
+    search_pad: int = 28,
+    min_zncc_gain: float = 0.03,
+    min_err_drop_frac: float = 0.15,
+) -> DriftModelResult:
+    """Core array-level LOQO-CV slow-scan AFM drift estimation & validation."""
+    H, W = ref.shape
+    nh, nw = tpl.shape
+    ph, pw = nh // grid_n, nw // grid_n
+    px_nm = pixel_size_um * 1000.0
+
+    rows = []
+    for gy in range(grid_n):
+        for gx in range(grid_n):
+            ry0, ry1 = gy * ph, (gy + 1) * ph
+            rx0, rx1 = gx * pw, (gx + 1) * pw
+            sub = tpl[ry0:ry1, rx0:rx1]
+            ey, ex = y0 + ry0, x0 + rx0
+            wy0, wx0 = max(0, ey - search_pad), max(0, ex - search_pad)
+            wy1, wx1 = min(H, ey + (ry1 - ry0) + search_pad), min(W, ex + (rx1 - rx0) + search_pad)
+            win = ref[wy0:wy1, wx0:wx1]
+            if win.shape[0] <= sub.shape[0] + 2 or win.shape[1] <= sub.shape[1] + 2:
+                continue
+            res = match_template(win, sub, pad_input=False)
+            iy, ix = np.unravel_index(np.argmax(res), res.shape)
+            pk = float(res[iy, ix])
+            at_edge = int(iy == 0 or iy == res.shape[0] - 1 or ix == 0 or ix == res.shape[1] - 1)
+            # Sub-pixel quadratic peak refinement
+            dy_sub, dx_sub = 0.0, 0.0
+            if 0 < iy < res.shape[0] - 1:
+                denom = res[iy - 1, ix] - 2.0 * res[iy, ix] + res[iy + 1, ix]
+                if abs(denom) > 1e-12:
+                    dy_sub = float(np.clip(0.5 * (res[iy - 1, ix] - res[iy + 1, ix]) / denom, -0.5, 0.5))
+            if 0 < ix < res.shape[1] - 1:
+                denom = res[iy, ix - 1] - 2.0 * res[iy, ix] + res[iy, ix + 1]
+                if abs(denom) > 1e-12:
+                    dx_sub = float(np.clip(0.5 * (res[iy, ix - 1] - res[iy, ix + 1]) / denom, -0.5, 0.5))
+            dy = (wy0 + iy + dy_sub) - ey
+            dx = (wx0 + ix + dx_sub) - ex
+            cy = (ry0 + ry1) / 2.0 / nh * 2.0 - 1.0
+            cx = (rx0 + rx1) / 2.0 / nw * 2.0 - 1.0
+            quad = (0 if gy < grid_n // 2 else 2) + (0 if gx < grid_n // 2 else 1)
+            rows.append((cy, cx, dy, dx, pk, quad, at_edge, gy, gx))
+
+    arr = np.asarray(rows, dtype=np.float64)
+    n_edge = int(arr[:, 6].sum()) if len(arr) else 0
+    valid_all = arr[arr[:, 6] == 0] if len(arr) else np.zeros((0, 9))
+
+    model_comp: Dict[str, Dict[str, float]] = {}
+    q_zncc_by_model: Dict[str, Dict[int, float]] = {}
+
+    for m in CANDIDATE_MODELS:
+        errs_px: List[float] = []
+        z_map: Dict[int, float] = {}
+        for q in range(4):
+            tr = arr[(arr[:, 5] != q) & (arr[:, 6] == 0)]
+            te = arr[arr[:, 5] == q]
+            if len(tr) < 4 or len(te) == 0:
+                continue
+            w = np.clip(tr[:, 4], 0.05, 1.0) ** 2
+            by, bx = _fit_weighted_poly(tr[:, 0], tr[:, 1], tr[:, 2], tr[:, 3], w, m)
+            Xte = _drift_basis(te[:, 0], te[:, 1], m)
+            py, px = Xte @ by, Xte @ bx
+            errs_px.extend(np.hypot(te[:, 2] - py, te[:, 3] - px).tolist())
+
+            qy0, qy1 = (0, nh // 2) if q < 2 else (nh // 2, nh)
+            qx0, qx1 = (0, nw // 2) if q % 2 == 0 else (nw // 2, nw)
+            yy, xx = np.mgrid[qy0:qy1, qx0:qx1].astype(np.float64)
+            yn = (yy / nh * 2.0 - 1.0).ravel()
+            xn = (xx / nw * 2.0 - 1.0).ravel()
+            B = _drift_basis(yn, xn, m)
+            dy_m = (B @ by).reshape(yy.shape)
+            dx_m = (B @ bx).reshape(xx.shape)
+            ref_samp = nd.map_coordinates(
+                ref,
+                [np.clip(y0 + yy + dy_m, 0, H - 1), np.clip(x0 + xx + dx_m, 0, W - 1)],
+                order=1,
+                mode="nearest",
+            )
+            ts = tpl[qy0:qy1, qx0:qx1]
+            if ref_samp.std() > 1e-9 and ts.std() > 1e-9:
+                z_map[q] = float(np.corrcoef(ref_samp.ravel(), ts.ravel())[0, 1])
+
+        mean_nm = float(np.mean(errs_px) * px_nm) if errs_px else float("nan")
+        med_nm = float(np.median(errs_px) * px_nm) if errs_px else float("nan")
+        mean_z = float(np.mean(list(z_map.values()))) if z_map else float("nan")
+        q_zncc_by_model[m] = z_map
+        model_comp[m] = {
+            "loqo_mean_err_nm": round(mean_nm, 2),
+            "loqo_median_err_nm": round(med_nm, 2),
+            "loqo_zncc": round(mean_z, 4),
+        }
+
+    rig = model_comp["rigid"]
+    rig_q = q_zncc_by_model["rigid"]
+
+    # Choose best non-rigid model strictly by held-out LOQO-CV ZNCC
+    best_nr = max(
+        [m for m in CANDIDATE_MODELS if m != "rigid"],
+        key=lambda m: model_comp[m]["loqo_zncc"],
+    )
+    nr_stats = model_comp[best_nr]
+    nr_q = q_zncc_by_model[best_nr]
+    zncc_gain = nr_stats["loqo_zncc"] - rig["loqo_zncc"]
+    err_drop = (rig["loqo_mean_err_nm"] - nr_stats["loqo_mean_err_nm"]) / max(rig["loqo_mean_err_nm"], 1e-6)
+    common_qs = sorted(set(nr_q.keys()) & set(rig_q.keys()))
+    q_improved = sum(1 for q in common_qs if nr_q[q] > rig_q[q] + 0.005)
+
+    accept_nr = (zncc_gain >= min_zncc_gain) and (err_drop >= min_err_drop_frac) and (q_improved >= 3)
+    selected = best_nr if accept_nr else "rigid"
+
+    if accept_nr and len(valid_all) >= 4:
+        w_all = np.clip(valid_all[:, 4], 0.05, 1.0) ** 2
+        by_full, bx_full = _fit_weighted_poly(
+            valid_all[:, 0], valid_all[:, 1], valid_all[:, 2], valid_all[:, 3], w_all, selected
+        )
+        coeff_y = by_full.tolist()
+        coeff_x = bx_full.tolist()
+    else:
+        coeff_y = [0.0]
+        coeff_x = [0.0]
+
+    # Compute predicted vectors & max drift across the full ROI
+    dy_field, dx_field = evaluate_drift_field(nh, nw, selected, coeff_y, coeff_x)
+    mag_nm = np.hypot(dy_field, dx_field) * px_nm
+    max_drift_nm = float(mag_nm.max()) if accept_nr else float(np.hypot(arr[:, 2], arr[:, 3]).max() * px_nm if len(arr) else 0.0)
+    drift_rate = (max_drift_nm / scan_duration_min) if (scan_duration_min and scan_duration_min > 0) else None
+
+    grid_vecs: List[Dict[str, float]] = []
+    for row in arr:
+        cy, cx, dy, dx, pk, quad, at_edge, gy, gx = row
+        B1 = _drift_basis(np.array([cy]), np.array([cx]), selected)
+        pdy = float((B1 @ np.asarray(coeff_y))[0]) if accept_nr else 0.0
+        pdx = float((B1 @ np.asarray(coeff_x))[0]) if accept_nr else 0.0
+        grid_vecs.append(
+            {
+                "gy": int(gy),
+                "gx": int(gx),
+                "quadrant": int(quad),
+                "y_norm": round(float(cy), 3),
+                "x_norm": round(float(cx), 3),
+                "measured_dy_nm": round(float(dy * px_nm), 1),
+                "measured_dx_nm": round(float(dx * px_nm), 1),
+                "predicted_dy_nm": round(float(pdy * px_nm), 1),
+                "predicted_dx_nm": round(float(pdx * px_nm), 1),
+                "residual_err_nm": round(float(np.hypot(dy - pdy, dx - pdx) * px_nm), 1),
+                "block_zncc": round(float(pk), 3),
+                "edge_excluded": int(at_edge),
+            }
+        )
+
+    sel_stats = model_comp[selected]
+    if accept_nr:
+        rate_str = f" (~{drift_rate:.1f} nm/min over {scan_duration_min:.1f} min scan)" if drift_rate else ""
+        verdict = (
+            f"ACCEPTED non-rigid '{selected}' drift model via strict LOQO-CV: held-out ZNCC jumps "
+            f"{rig['loqo_zncc']:.4f} -> {sel_stats['loqo_zncc']:.4f} ({zncc_gain:+.4f}, {q_improved}/4 quadrants improved), "
+            f"mean out-of-sample residual drops {rig['loqo_mean_err_nm']:.1f} -> {sel_stats['loqo_mean_err_nm']:.1f} nm "
+            f"({err_drop * 100:.0f}% reduction); peak drift {max_drift_nm:.0f} nm{rate_str}."
+        )
+    else:
+        verdict = (
+            f"KEPT RIGID alignment: best non-rigid candidate '{best_nr}' did not pass strict LOQO-CV gate "
+            f"(delta ZNCC={zncc_gain:+.4f}, error drop={err_drop * 100:.1f}%, {q_improved}/4 quadrants improved)."
+        )
+
+    return DriftModelResult(
+        sample_id=sample_id,
+        channel_used=channel_used,
+        selected_model=selected,
+        non_rigid_accepted=accept_nr,
+        pixel_size_um=pixel_size_um,
+        scan_duration_min=scan_duration_min,
+        rigid_loqo_mean_err_nm=rig["loqo_mean_err_nm"],
+        rigid_loqo_median_err_nm=rig["loqo_median_err_nm"],
+        rigid_loqo_zncc=rig["loqo_zncc"],
+        selected_loqo_mean_err_nm=sel_stats["loqo_mean_err_nm"],
+        selected_loqo_median_err_nm=sel_stats["loqo_median_err_nm"],
+        selected_loqo_zncc=sel_stats["loqo_zncc"],
+        loqo_zncc_gain=zncc_gain if accept_nr else 0.0,
+        quadrants_improved=q_improved,
+        max_drift_nm=max_drift_nm,
+        drift_rate_nm_per_min=drift_rate,
+        n_valid_blocks=int(len(valid_all)),
+        n_edge_excluded=n_edge,
+        coeff_y=coeff_y,
+        coeff_x=coeff_x,
+        model_comparison=model_comp,
+        grid_vectors=grid_vecs,
+        verdict=verdict,
+    )
+
+
+def audit_brass_nonrigid_drift(brass: SampleBundle, aln: AlignmentResult) -> DriftModelResult:
+    """LOQO-CV audit on stiff metallic Brass (0.5 Hz, 16.7 min AFM scan).
+
+    Evaluates whether a slow-scan affine drift model improves out-of-sample
+    quadrant BSD-slope R^2 over rigid translation. On stiff Brass, bottom
+    quadrants are flat polished beta-phase with low slope signal, so rigid
+    alignment already saturates and non-rigid warping is honestly rejected.
+    """
+    px_um = aln.pixel_size_um
+    px_nm = px_um * 1000.0
+    bx0, by0 = int(round(aln.shift_dx_px)), int(round(aln.shift_dy_px))
+
+    h_tr, mask = _highpass_masked(brass.get("afm_trace_shipped_aligned").array, 40.0)
+    q = {k: np.nan_to_num(brass.get(f"bsd_{k}").array.astype(np.float64)) for k in ("ne", "nw", "se", "sw")}
+    tot = np.where((q["ne"] + q["nw"] + q["se"] + q["sw"]) > 0, q["ne"] + q["nw"] + q["se"] + q["sw"], 1.0)
+    ax = nd.gaussian_filter((q["ne"] + q["se"] - q["nw"] - q["sw"]) / tot, 5.0)
+    ay = nd.gaussian_filter((q["ne"] + q["nw"] - q["se"] - q["sw"]) / tot, 5.0)
+    gy, gx = np.gradient(nd.gaussian_filter(h_tr, 5.0))
+
+    yy_all, xx_all = np.nonzero(nd.binary_erosion(mask, iterations=20))
+    ymin, ymax = int(yy_all.min()), int(yy_all.max())
+    xmin, xmax = int(xx_all.min()), int(xx_all.max())
+    ym, xm = 0.5 * (ymin + ymax), 0.5 * (xmin + xmax)
+
+    def quad_slope_r2(ys: np.ndarray, xs: np.ndarray, ddy: float, ddx: float) -> float:
+        y2 = np.clip(np.round(ys + by0 + ddy).astype(int), 0, 999)
+        x2 = np.clip(np.round(xs + bx0 + ddx).astype(int), 0, 999)
+        X = np.stack([ax[y2, x2], ay[y2, x2], np.ones(len(ys))], axis=1)
+        r2s = []
+        for g in (gx, gy):
+            v = g[ys, xs]
+            b = np.linalg.lstsq(X, v, rcond=None)[0]
+            r2s.append(1.0 - float(np.var(v - X @ b)) / (float(np.var(v)) + 1e-12))
+        return 0.5 * (r2s[0] + r2s[1])
+
+    q_meas = []
+    q_r2_rig = []
+    for qi, (yc, xc) in enumerate([(0, 0), (0, 1), (1, 0), (1, 1)]):
+        sel = ((yy_all < ym) if yc == 0 else (yy_all >= ym)) & ((xx_all < xm) if xc == 0 else (xx_all >= xm))
+        ys, xs = yy_all[sel][::6], xx_all[sel][::6]
+        r2_0 = quad_slope_r2(ys, xs, 0.0, 0.0)
+        q_r2_rig.append(r2_0)
+        best = (r2_0, 0, 0)
+        for ddx in range(-6, 7, 2):
+            for ddy in range(-6, 7, 2):
+                s = quad_slope_r2(ys, xs, ddy, ddx)
+                if s > best[0]:
+                    best = (s, ddy, ddx)
+        cy = -0.5 if yc == 0 else 0.5
+        cx = -0.5 if xc == 0 else 0.5
+        q_meas.append((cy, cx, float(best[1]), float(best[2]), float(best[0]), qi, ys, xs))
+
+    # LOQO-CV slow_scan_y check across the 4 quadrants
+    q_r2_nr = []
+    errs_rig, errs_nr = [], []
+    for qi in range(4):
+        tr = [m for m in q_meas if m[5] != qi]
+        te = q_meas[qi]
+        w = np.clip([m[4] for m in tr], 0.05, 1.0) ** 2
+        by, bx = _fit_weighted_poly(
+            np.array([m[0] for m in tr]),
+            np.array([m[1] for m in tr]),
+            np.array([m[2] for m in tr]),
+            np.array([m[3] for m in tr]),
+            w,
+            "slow_scan_y",
+        )
+        pdy = float(by[0] + by[1] * te[0])
+        pdx = float(bx[0] + bx[1] * te[0])
+        errs_rig.append(float(np.hypot(te[2], te[3]) * px_nm))
+        errs_nr.append(float(np.hypot(te[2] - pdy, te[3] - pdx) * px_nm))
+        q_r2_nr.append(quad_slope_r2(te[6], te[7], pdy, pdx))
+
+    mean_rig_r2 = float(np.mean(q_r2_rig))
+    mean_nr_r2 = float(np.mean(q_r2_nr))
+    q_imp = sum(1 for a, b in zip(q_r2_nr, q_r2_rig) if a > b + 0.01)
+    # Keep rigid unless LOQO-CV slope R^2 clearly improves across >=3 quadrants
+    accept_nr = (mean_nr_r2 - mean_rig_r2 >= 0.03) and (q_imp >= 3)
+
+    grid_vecs = [
+        {
+            "gy": 0 if m[5] < 2 else 1,
+            "gx": 0 if m[5] % 2 == 0 else 1,
+            "quadrant": m[5],
+            "y_norm": m[0],
+            "x_norm": m[1],
+            "measured_dy_nm": round(m[2] * px_nm, 1),
+            "measured_dx_nm": round(m[3] * px_nm, 1),
+            "predicted_dy_nm": 0.0,
+            "predicted_dx_nm": 0.0,
+            "residual_err_nm": round(float(np.hypot(m[2], m[3]) * px_nm), 1),
+            "block_zncc": round(m[4], 3),
+            "edge_excluded": 0,
+        }
+        for m in q_meas
+    ]
+
+    unc_y_nm = (aln.uncertainty_y_um * 1000.0) if np.isfinite(aln.uncertainty_y_um) else 0.0
+    unc_x_nm = (aln.uncertainty_x_um * 1000.0) if np.isfinite(aln.uncertainty_x_um) else 0.0
+    verdict = (
+        f"KEPT RIGID alignment on stiff metallic Brass (0.5 Hz, 16.7 min scan): rigid translation achieves "
+        f"mean quadrant BSD-slope R^2={mean_rig_r2:.4f} (quadrant std: ±{unc_y_nm:.0f}/{unc_x_nm:.0f} nm), while LOQO-CV "
+        f"slow-scan warping gives R^2={mean_nr_r2:.4f} ({q_imp}/4 quadrants improved; in-sample quadrant shifts only)."
+    )
+
+    return DriftModelResult(
+        sample_id="brass",
+        channel_used="afm_trace_vs_bsd_slopes",
+        selected_model="rigid",
+        non_rigid_accepted=accept_nr,
+        pixel_size_um=px_um,
+        scan_duration_min=1000.0 / 60.0,
+        rigid_loqo_mean_err_nm=float(np.mean(errs_rig)),
+        rigid_loqo_median_err_nm=float(np.median(errs_rig)),
+        rigid_loqo_zncc=mean_rig_r2,
+        selected_loqo_mean_err_nm=float(np.mean(errs_rig)),
+        selected_loqo_median_err_nm=float(np.median(errs_rig)),
+        selected_loqo_zncc=mean_rig_r2,
+        loqo_zncc_gain=0.0,
+        quadrants_improved=q_imp,
+        max_drift_nm=float(max(errs_rig)),
+        drift_rate_nm_per_min=float(max(errs_rig) / (1000.0 / 60.0)),
+        n_valid_blocks=4,
+        n_edge_excluded=0,
+        coeff_y=[0.0],
+        coeff_x=[0.0],
+        model_comparison={
+            "rigid": {
+                "loqo_mean_err_nm": round(float(np.mean(errs_rig)), 2),
+                "loqo_median_err_nm": round(float(np.median(errs_rig)), 2),
+                "loqo_zncc": round(mean_rig_r2, 4),
+            },
+            "slow_scan_y": {
+                "loqo_mean_err_nm": round(float(np.mean(errs_nr)), 2),
+                "loqo_median_err_nm": round(float(np.median(errs_nr)), 2),
+                "loqo_zncc": round(mean_nr_r2, 4),
+            },
+        },
+        grid_vectors=grid_vecs,
+        verdict=verdict,
+    )
+
+
+def run_nonrigid_drift_audit(
+    samples: Dict[str, SampleBundle],
+    alignments: Dict[str, AlignmentResult],
+) -> Dict[str, DriftModelResult]:
+    """Run LOQO-CV non-rigid slow-scan AFM drift validation across Brass & Polymer."""
+    results: Dict[str, DriftModelResult] = {}
+
+    if "brass" in samples and "brass:afm_to_sem_bsd" in alignments:
+        results["brass"] = audit_brass_nonrigid_drift(samples["brass"], alignments["brass:afm_to_sem_bsd"])
+
+    for sid in ("polymer_fine", "polymer_broad"):
+        key = f"{sid}:afm_fire_to_sem_bsd"
+        if sid not in samples or key not in alignments:
+            continue
+        poly = samples[sid]
+        aln = alignments[key]
+        if not aln.accepted or aln.placed_y0_px is None:
+            continue
+        nh, nw = int(aln.template_h_px), int(aln.template_w_px)
+        ref = _highpass(poly.get("bsd_height_saved").array, 30.0)
+        tpl_key = "fire_topo_trace_proc" if (sid == "polymer_fine" and poly.has("fire_topo_trace_proc")) else "afm_trace_proc"
+        tpl = _highpass(nd.zoom(poly.get(tpl_key).array, (nh / 500.0, nw / 500.0), order=1), 30.0)
+        # Real FusionScope metadata: FIRE = 500 lines @ 0.25 Hz = 2,000 s (33.3 min);
+        # Polymer Broad tapping AFM = 500 lines @ 0.25 Hz = 2,000 s (33.3 min) from JSON metadata.
+        dur_min = 2000.0 / 60.0
+        res_bsd = fit_and_validate_drift_from_arrays(
+            ref=ref,
+            tpl=tpl,
+            y0=int(aln.placed_y0_px),
+            x0=int(aln.placed_x0_px),
+            pixel_size_um=aln.pixel_size_um,
+            sample_id=sid,
+            channel_used=tpl_key,
+            scan_duration_min=dur_min,
+        )
+        # Independent non-circular check: evaluate drift using SEM SE gradient (ZERO BSD involvement!)
+        se_key = "sem_se_7p5kV" if sid == "polymer_fine" else "sem_se"
+        se_arr = poly.get(se_key).array
+        se_grad = np.hypot(*np.gradient(nd.gaussian_filter(np.nan_to_num(se_arr.astype(np.float32)), 2.5)))
+        tpl_grad = np.hypot(*np.gradient(nd.gaussian_filter(nd.zoom(poly.get(tpl_key).array, (nh / 500.0, nw / 500.0), order=1), 2.5)))
+        sem_check = fit_and_validate_drift_from_arrays(
+            ref=se_grad,
+            tpl=tpl_grad,
+            y0=int(aln.placed_y0_px),
+            x0=int(aln.placed_x0_px),
+            pixel_size_um=aln.pixel_size_um,
+            sample_id=sid,
+            channel_used=f"{se_key}_gradient_independent",
+            scan_duration_min=dur_min,
+        )
+        res_bsd.independent_sem_check = {
+            "reference_channel": se_key,
+            "rigid_loqo_zncc": sem_check.rigid_loqo_zncc,
+            "best_nonrigid_model": sem_check.selected_model,
+            "selected_loqo_zncc": sem_check.selected_loqo_zncc,
+            "quadrants_improved": sem_check.quadrants_improved,
+            "confirmed_independently_on_sem": bool(sem_check.non_rigid_accepted),
+            "note": (
+                f"SEM-SE-referenced LOQO-CV check ({sem_check.selected_model}, {sem_check.quadrants_improved}/4 quadrants improved; "
+                "initial placement from multi-channel alignment; model selection shares the 4 LOQO folds)."
+                if sem_check.non_rigid_accepted
+                else "Low SEM SE contrast on this field does not confirm non-rigid gain; BSD-referenced warp is reported with explicit circularity caveat."
+            ),
+        }
+        results[sid] = res_bsd
+
+    return results

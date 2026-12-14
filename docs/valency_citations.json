@@ -1,0 +1,226 @@
+{
+  "mcp_server": "https://mcp.valency.io/",
+  "protocol_version": "2025-11-25",
+  "server_info": {
+    "icons": [
+      {
+        "mimeType": "image/png",
+        "sizes": [
+          "95x96"
+        ],
+        "src": "data:image/png;base64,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"
+      }
+    ],
+    "name": "valency-research-mcp",
+    "version": "0.12.6"
+  },
+  "available_tools_count": 36,
+  "list_sources_verified": true,
+  "search_tool_used": "semantic_search_papers",
+  "query_trace": [
+    {
+      "sample": "brass",
+      "topic": "4Q-BSD surface topography vs atomic-number contrast",
+      "tool": "semantic_search_papers",
+      "query": "four-quadrant backscattered electron detector shape from shading surface topography atomic number contrast SEM",
+      "n_returned": 3
+    },
+    {
+      "sample": "brass",
+      "topic": "Correlative SEM AFM EDS duplex alpha/beta brass characterization",
+      "tool": "semantic_search_papers",
+      "query": "duplex alpha beta brass copper zinc alloy microstructure SEM EDS AFM polishing relief",
+      "n_returned": 3
+    },
+    {
+      "sample": "polymer",
+      "topic": "AFM force spectroscopy deflection sensitivity calibration PS/LDPE",
+      "tool": "semantic_search_papers",
+      "query": "atomic force microscopy cantilever deflection sensitivity calibration nanomechanical modulus polymer blend PS LDPE",
+      "n_returned": 3
+    },
+    {
+      "sample": "polymer",
+      "topic": "Low-voltage 7.5 kV vs 15 kV SEM polymer thin film contrast",
+      "tool": "semantic_search_papers",
+      "query": "low voltage scanning electron microscopy polymer thin film contrast beam penetration silicon substrate",
+      "n_returned": 3
+    },
+    {
+      "sample": "polymer",
+      "topic": "15 kV EDS interaction volume thin polymer film on silicon substrate",
+      "tool": "semantic_search_papers",
+      "query": "EDS electron beam interaction volume thin polymer film silicon substrate carbon X-ray attenuation",
+      "n_returned": 3
+    },
+    {
+      "sample": "wire",
+      "topic": "Nb3Sn superconducting wire Cu matrix Ta diffusion barrier microstructure",
+      "tool": "semantic_search_papers",
+      "query": "Nb3Sn superconducting wire microstructure tantalum diffusion barrier copper matrix SEM EDS",
+      "n_returned": 3
+    },
+    {
+      "sample": "wire",
+      "topic": "Cross-modal SEM AFM registration drift correction",
+      "tool": "semantic_search_papers",
+      "query": "correlative SEM AFM image registration alignment drift correction microscopy",
+      "n_returned": 3
+    }
+  ],
+  "citations": {
+    "brass": [
+      {
+        "id": "VALENCY-BRASS-1",
+        "title": "3D surface topography imaging in SEM with improved backscattered electron detector: Arrangement and reconstruction algorithm.",
+        "source": "Borzunov, A A, Karaulov, V Y, Koshev, N A et al. \u00b7 pubmed \u00b7 ID/DOI: 10.1016/j.ultramic.2019.112830",
+        "relevance": "[4Q-BSD surface topography vs atomic-number contrast] We propose a new SFS (shape from shading) technique for improved 3D surface reconstruction and imaging of relatively smooth surface topography using the scanning electron microscope (SEM). The new arrangement of backscattered electrons detector plates allows decreasing the initia",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-BRASS-2",
+        "title": "Principal image decomposition for multi-detector backscatter electron topography reconstruction.",
+        "source": "Neggers, Jan, H\u00e9ripr\u00e9, Eva, Bonnet, Marc et al. \u00b7 pubmed \u00b7 ID/DOI: 10.1016/j.ultramic.2020.113200",
+        "relevance": "[4Q-BSD surface topography vs atomic-number contrast] Scanning Electron Microscopes (SEMs) often generate images with a shaded appearance which gives a natural 3D impression. Ergo, quite a few methods to reconstruct the 3D surface topography from these using shape-from-shading methods are available in the literature. Here, a novel a",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-BRASS-3",
+        "title": "The method for the reconstruction of complex images of specimens using backscattered electrons.",
+        "source": "Kaczmarek, Danuta, Domaradzki, Jaroslaw \u00b7 pubmed \u00b7 ID/DOI: 11998903",
+        "relevance": "[4Q-BSD surface topography vs atomic-number contrast] The backscattered electron signal (BSE) is widely used for investigation of specimen surfaces in a scanning electron microscope (SEM). The development of multiple detector systems for BSE signal detection and the methods of digital processing of these signals have allowed for rec",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-BRASS-4",
+        "title": "Evaluation of Dihedral Angle Twin Boundaries in Cu10 wt%Zn Alloy Using Atomic Force Microscopy.",
+        "source": "Starostina, Nataliya, McGuire, Ann, Rowan, Richard \u00b7 pubmed \u00b7 ID/DOI: 10.1017/S1431927621011995",
+        "relevance": "[Correlative SEM AFM EDS duplex alpha/beta brass characterization] Atomic force microscopy (AFM) measurements of dihedral angles are conducted for the first time to characterize the ratio of the twin-boundary energy (\u03b3\u03a4) to the surface free energy (\u03b3S). In plane, twin morphology is measured with AFM, verified by scanning electron microscopy, opt",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-BRASS-5",
+        "title": "Influence of increasing zinc contents in brass in the early stages of corrosion investigated by in-situ TM-AFM and SIMS.",
+        "source": "Kleber, Christoph, Rosner, Martin, Hutter, Herbert et al. \u00b7 pubmed \u00b7 ID/DOI: 12324858",
+        "relevance": "[Correlative SEM AFM EDS duplex alpha/beta brass characterization] In-situ tapping mode atomic force microscopy (TM-AFM), a powerful, high-resolution imaging technique for determining the structure of surfaces and ex-situ secondary ion mass spectroscopy (SIMS), a multielement, high-depth-resolution method, were used to examine the influence of i",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-BRASS-6",
+        "title": "Sample preparation methods for optimal HS-AFM analysis: Duplex stainless steel.",
+        "source": "Moore, Stacy, Warren, Alexander D, Burrows, Robert et al. \u00b7 pubmed \u00b7 ID/DOI: 10.1016/j.ultramic.2021.113210",
+        "relevance": "[Correlative SEM AFM EDS duplex alpha/beta brass characterization] The contact mode high-speed atomic force microscope (AFM) operates orders of magnitude faster than conventional AFMs. It is capable of capturing multiple frames per second with nanometre-scale lateral resolution and subatomic height resolution. This advancement in imaging rate al",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      }
+    ],
+    "polymer": [
+      {
+        "id": "VALENCY-POLYMER-1",
+        "title": "Spatially resolved frequency-dependent elasticity measured with pulsed force microscopy and nanoindentation.",
+        "source": "Sweers, Kim K M, van der Werf, Kees O, Bennink, Martin L et al. \u00b7 pubmed \u00b7 ID/DOI: 10.1039/c2nr12066f",
+        "relevance": "[AFM force spectroscopy deflection sensitivity calibration PS/LDPE] Recently several atomic force microscopy (AFM)-based surface property mapping techniques like pulsed force microscopy (PFM), harmonic force microscopy or Peakforce QNM\u00ae have been introduced to measure the nano- and micro-mechanical properties of materials. These modes all work at",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-POLYMER-2",
+        "title": "A method to quantitatively measure the elastic modulus of materials in nanometer scale using atomic force microscopy.",
+        "source": "Tang, B, Ngan, A H W, Pethica, J B \u00b7 pubmed \u00b7 ID/DOI: 10.1088/0957-4484/19/49/495713",
+        "relevance": "[AFM force spectroscopy deflection sensitivity calibration PS/LDPE] A method is proposed for quantitatively measuring the elastic modulus of materials using atomic force microscopy (AFM) nanoindentation. In this method, the cantilever deformation and the tip-sample interaction during the early loading portion are treated as two springs in series,",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-POLYMER-3",
+        "title": "Enhancing the optical lever sensitivity of microcantilevers for dynamic atomic force microscopy via integrated low frequency paddles.",
+        "source": "Shaik, Nurul Huda, Reifenberger, Ronald G, Raman, Arvind \u00b7 pubmed \u00b7 ID/DOI: 10.1088/0957-4484/27/19/195502",
+        "relevance": "[AFM force spectroscopy deflection sensitivity calibration PS/LDPE] A method is presented to enhance the optical lever sensitivity in dynamic atomic force microscopy (AFM) by nearly an order of magnitude over a wide frequency bandwidth. This is achieved by fabricating or releasing a paddle with a soft hinge close to the free end of the AFM microc",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-POLYMER-4",
+        "title": "Low-voltage electron microscopy of polymer and organic molecular thin films.",
+        "source": "Drummy, Lawrence F, Yang, Junyan, Martin, David C \u00b7 pubmed \u00b7 ID/DOI: 15149719",
+        "relevance": "[Low-voltage 7.5 kV vs 15 kV SEM polymer thin film contrast] We have demonstrated the capabilities of a novel low-voltage electron microscope (LVEM) for imaging polymer and organic molecular thin films. The LVEM can operate in transmission electron microscopy, scanning transmission electron microscopy, scanning electron microscopy, and ele",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-POLYMER-5",
+        "title": "Angle selective backscattered electron contrast in the low-voltage scanning electron microscope: Simulation and experiment for polymers.",
+        "source": "Wan, Q, Masters, R C, Lidzey, D et al. \u00b7 pubmed \u00b7 ID/DOI: 10.1016/j.ultramic.2016.09.006",
+        "relevance": "[Low-voltage 7.5 kV vs 15 kV SEM polymer thin film contrast] Recently developed detectors can deliver high resolution and high contrast images of nanostructured carbon based materials in low voltage scanning electron microscopes (LVSEM) with beam deceleration. Monte Carlo Simulations are also used to predict under which exact imaging condi",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-POLYMER-6",
+        "title": "Investigation of quantitative secondary electron imaging of semiconducting polymer materials using environmental scanning electron microscopy.",
+        "source": "Williams, S J, Donald, A M \u00b7 pubmed \u00b7 ID/DOI: 15566496",
+        "relevance": "[Low-voltage 7.5 kV vs 15 kV SEM polymer thin film contrast] The development of environmental scanning electron microscopy has opened the way for the examination of a wide variety of new sample types that were previously inaccessible to conventional scanning electron microscope techniques. With the advent of such a new methodology comes al",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-POLYMER-7",
+        "title": "Effects of the carbon coating and the surface oxide layer in electron probe microanalysis.",
+        "source": "Limandri, Silvina P, Carreras, Alejo C, Trincavelli, Jorge C \u00b7 pubmed \u00b7 ID/DOI: 10.1017/S1431927610093761",
+        "relevance": "[15 kV EDS interaction volume thin polymer film on silicon substrate] Effects related with the attenuation and deflection suffered by an electron beam when it passes through a carbon conductive coating and an oxide film layer on the surface of bulk samples are studied by Monte Carlo simulations and energy dispersive spectroscopy with electron excit",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-POLYMER-8",
+        "title": "Reference-free evaluation of thin films mass thickness and composition through energy dispersive x-ray spectroscopy",
+        "source": "Andrea Pazzaglia, Alessandro Maffini, David Dellasega et al. \u00b7 arxiv \u00b7 ID/DOI: 10.1016/j.matchar.2019.04.030",
+        "relevance": "[15 kV EDS interaction volume thin polymer film on silicon substrate] In this paper we report the development of a new method for the evaluation of thin films mass thickness and composition based on the Energy Dispersive X-Ray Spectroscopy (EDS). The method exploits the theoretical calculation of the in-depth characteristic X-ray generation distrib",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-POLYMER-9",
+        "title": "The secondary X-ray fluorescence and absorption near the interface of multi-material: case of EDS microanalysis.",
+        "source": "Zoukel, A, Khouchaf, L \u00b7 pubmed \u00b7 ID/DOI: 10.1016/j.micron.2014.06.009",
+        "relevance": "[15 kV EDS interaction volume thin polymer film on silicon substrate] A simple model is proposed to take into account secondary X-ray fluorescence and absorption effects near the interface. This model is based on the investigation of the shape change of the first derivative equation that can fit the sigmoidal EDS profile obtained when a high vacuum",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      }
+    ],
+    "wire": [
+      {
+        "id": "VALENCY-WIRE-1",
+        "title": "Critical current densities and microstructures in Rod-in-Tube and Tube Type Nb3Sn strands - Present status and prospects for improvement",
+        "source": "X Xu, M D Sumption, S Bhartiya et al. \u00b7 arxiv \u00b7 ID/DOI: 10.1088/0953-2048/26/7/075015",
+        "relevance": "[Nb3Sn superconducting wire Cu matrix Ta diffusion barrier microstructure] In this work, the transport and magnetization properties of distributed-barrier Rod-in-Tube (RIT) strands and Tube Type strands are studied. While Tube Type strands had smaller magnetizations and thus better stabilities in the low field region, their 12 T non-Cu Jcs were somewhat",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-WIRE-2",
+        "title": "Significant enhancement of compositional and superconducting homogeneity in Ti rather than Ta-doped Nb3Sn",
+        "source": "C. Tarantini, Z.H. Sung, P.J. Lee et al. \u00b7 arxiv \u00b7 ID/DOI: 10.1063/1.4940726",
+        "relevance": "[Nb3Sn superconducting wire Cu matrix Ta diffusion barrier microstructure] Nb3Sn wires are now very close to their final optimization but despite its classical nature, detailed understanding of the role of Ta and Ti doping in the A15 is not fully understood. Long thought to be essentially equivalent in their influence on Hc2, they were interchangeably a",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-WIRE-3",
+        "title": "Superconducting current path and flux line shape in NbTiTa obtained by inter-diffusion process.",
+        "source": "Bormio-Nunes, Cristina, Ghivelder, Luis \u00b7 pubmed \u00b7 ID/DOI: 10.1088/0953-8984/20/46/465222",
+        "relevance": "[Nb3Sn superconducting wire Cu matrix Ta diffusion barrier microstructure] This investigation presents a comprehensive characterization of magnetic and transport properties of an interesting superconducting wire, Nb-Ti-Ta, obtained through the solid-state diffusion between Nb-12\u00a0at.%Ta alloy and pure Ti. The physical properties obtained from magnetic an",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-WIRE-4",
+        "title": "Redundant Cross-Correlation for Drift Correction in SEM Nanoparticle Imaging",
+        "source": "Iago Bischoff Montenegro, Konrad Prikoszovich, Subin Lee et al. \u00b7 arxiv \u00b7 ID/DOI: 2410.23390v1",
+        "relevance": "[Cross-modal SEM AFM registration drift correction] Scanning Electron Microscopy (SEM) is a widely used tool for nanoparticle characterization, but long-term directional drift can compromise image quality. We present a novel algorithm for post-imaging drift correction in SEM nanoparticle imaging. Our approach combines multiple rap",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-WIRE-5",
+        "title": "Computer-readable Image Markers for Automated Registration in Correlative Microscopy autoCRIM",
+        "source": "J. Sheriff, I.W. Fletcher, P.J. Cumpson \u00b7 arxiv \u00b7 ID/DOI: 2011.14949v1",
+        "relevance": "[Cross-modal SEM AFM registration drift correction] We present a newly developed methodology using computer-readable fiducial markers to allow images from multiple imaging modalities to be registered automatically. This methodology makes it possible to correlate images from many surface imaging techniques to provide an unprecedent",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      },
+      {
+        "id": "VALENCY-WIRE-6",
+        "title": "Computer-readable Image Markers for Automated Registration in Correlative Microscopy - \"autoCRIM\".",
+        "source": "Sheriff, J, Fletcher, I W, Cumpson, P J \u00b7 pubmed \u00b7 ID/DOI: 10.1016/j.ultramic.2021.113322",
+        "relevance": "[Cross-modal SEM AFM registration drift correction] We present a newly developed methodology using computer-readable fiducial markers to allow images from multiple imaging modalities to be registered automatically. This methodology makes it possible to correlate images from many surface imaging techniques to provide an unprecedent",
+        "retrieved_via": "Valency MCP (semantic_search_papers)"
+      }
+    ]
+  }
+}

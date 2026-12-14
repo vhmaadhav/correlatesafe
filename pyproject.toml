@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "correlatesafe"
+version = "0.1.0"
+description = "CorrelateSafe: Verified multi-channel alignment, honest contrast attribution, and active measurement planning for correlative SEM/EDS/AFM microscopy (Microscopy Hackathon 3 — Challenge 1.22)."
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "tifffile>=2024.2",
+    "imagecodecs>=2024.1",
+    "scikit-image>=0.22",
+    "matplotlib>=3.8",
+    "pillow>=10.0",
+    "anthropic>=0.40",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
