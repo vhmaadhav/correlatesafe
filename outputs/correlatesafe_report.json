@@ -1,5 +1,5 @@
 {
-  "runtime_seconds": 65.59,
+  "runtime_seconds": 46.66,
   "specimens": {
     "brass": {
       "width_um": 27.869,
@@ -37,7 +37,7 @@
       "refusals": [
         "REFUSE absolute Young's modulus / quantitative stiffness (GPa/MPa/kPa/Pa or calibrated nN/um): FIRE deflection sensitivity metadata has calibrated=false (provisional relative mechanical contrast only).",
         "REFUSE exported Polymer EDS element maps (Z07_N..Z54_Xe): raw 90x90x2048 spectral cube proves Z13_Al correlates r=0.921 with raw Si Ka (1.74 keV), Z14_Si is noise (r=-0.011), Al Ka has no local peak, and 11/12 exported maps are phantom noise.",
-        "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~72.4M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
+        "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~64.5M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
       ]
     },
     "polymer_broad": {
@@ -55,7 +55,7 @@
       "refusals": [
         "REFUSE absolute Young's modulus / quantitative stiffness (GPa/MPa/kPa/Pa or calibrated nN/um): FIRE deflection sensitivity metadata has calibrated=false (provisional relative mechanical contrast only).",
         "REFUSE exported Polymer EDS element maps (Z07_N..Z54_Xe): raw 90x90x2048 spectral cube proves Z13_Al correlates r=0.921 with raw Si Ka (1.74 keV), Z14_Si is noise (r=-0.011), Al Ka has no local peak, and 11/12 exported maps are phantom noise.",
-        "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~72.4M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
+        "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~64.5M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
       ]
     },
     "wire": {
@@ -36272,12 +36272,12 @@
     "polymer_fine": [
       "REFUSE absolute Young's modulus / quantitative stiffness (GPa/MPa/kPa/Pa or calibrated nN/um): FIRE deflection sensitivity metadata has calibrated=false (provisional relative mechanical contrast only).",
       "REFUSE exported Polymer EDS element maps (Z07_N..Z54_Xe): raw 90x90x2048 spectral cube proves Z13_Al correlates r=0.921 with raw Si Ka (1.74 keV), Z14_Si is noise (r=-0.011), Al Ka has no local peak, and 11/12 exported maps are phantom noise.",
-      "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~72.4M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
+      "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~64.5M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
     ],
     "polymer_broad": [
       "REFUSE absolute Young's modulus / quantitative stiffness (GPa/MPa/kPa/Pa or calibrated nN/um): FIRE deflection sensitivity metadata has calibrated=false (provisional relative mechanical contrast only).",
       "REFUSE exported Polymer EDS element maps (Z07_N..Z54_Xe): raw 90x90x2048 spectral cube proves Z13_Al correlates r=0.921 with raw Si Ka (1.74 keV), Z14_Si is noise (r=-0.011), Al Ka has no local peak, and 11/12 exported maps are phantom noise.",
-      "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~72.4M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
+      "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~64.5M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
     ],
     "wire": [
       "REFUSE pixelwise registration between Wire10 (60 um) and Wire11 (700 um overview): separate experiments failing quadrant-stability gate.",
@@ -37419,7 +37419,8 @@
       "claim": "PS domains have Young's modulus of 3.2 GPa from FIRE stiffness",
       "verdict": "REFUSED",
       "violations": [
-        "REFUSED: Polymer FIRE deflection sensitivity metadata has calibrated=false; only provisional relative mechanical contrast is supported, not absolute modulus/stiffness (GPa/MPa/kPa/Pa)."
+        "REFUSED: No calibrated nanomechanical modulus or pressure value exists for any specimen (GPa/MPa/kPa/Pa, N/mm2, psi). Only provisional relative mechanical contrast is supported.",
+        "REFUSED: Polymer FIRE deflection sensitivity metadata has calibrated=false; only provisional relative mechanical contrast is supported, not absolute modulus or stiffness."
       ]
     },
     {
@@ -37435,6 +37436,7 @@
       "claim": "Nb3Sn filaments achieve critical current Jc of 2500 A/mm^2",
       "verdict": "REFUSED",
       "violations": [
+        "REFUSED: Wire dataset_metadata.json confirms no critical-current (Jc), Tc, or transport performance measurements are included.",
         "REFUSED: Wire dataset_metadata.json confirms no critical-current (Jc), Tc, or transport performance measurements are included."
       ]
     },
@@ -37473,7 +37475,8 @@
       "claim": "PS domains have Young's modulus of 3.2 GPa from FIRE stiffness",
       "verdict": "REFUSED",
       "violations": [
-        "REFUSED: Polymer FIRE deflection sensitivity metadata has calibrated=false; only provisional relative mechanical contrast is supported, not absolute modulus/stiffness (GPa/MPa/kPa/Pa)."
+        "REFUSED: No calibrated nanomechanical modulus or pressure value exists for any specimen (GPa/MPa/kPa/Pa, N/mm2, psi). Only provisional relative mechanical contrast is supported.",
+        "REFUSED: Polymer FIRE deflection sensitivity metadata has calibrated=false; only provisional relative mechanical contrast is supported, not absolute modulus or stiffness."
       ]
     },
     {
@@ -37489,6 +37492,7 @@
       "claim": "Nb3Sn filaments achieve critical current Jc of 2500 A/mm^2",
       "verdict": "REFUSED",
       "violations": [
+        "REFUSED: Wire dataset_metadata.json confirms no critical-current (Jc), Tc, or transport performance measurements are included.",
         "REFUSED: Wire dataset_metadata.json confirms no critical-current (Jc), Tc, or transport performance measurements are included."
       ]
     },
@@ -37920,7 +37924,7 @@
       "active_refusals": [
         "REFUSE absolute Young's modulus / quantitative stiffness (GPa/MPa/kPa/Pa or calibrated nN/um): FIRE deflection sensitivity metadata has calibrated=false (provisional relative mechanical contrast only).",
         "REFUSE exported Polymer EDS element maps (Z07_N..Z54_Xe): raw 90x90x2048 spectral cube proves Z13_Al correlates r=0.921 with raw Si Ka (1.74 keV), Z14_Si is noise (r=-0.011), Al Ka has no local peak, and 11/12 exported maps are phantom noise.",
-        "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~72.4M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
+        "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~64.5M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
       ],
       "literature_citations": [
         {
@@ -38163,7 +38167,7 @@
       "active_refusals": [
         "REFUSE absolute Young's modulus / quantitative stiffness (GPa/MPa/kPa/Pa or calibrated nN/um): FIRE deflection sensitivity metadata has calibrated=false (provisional relative mechanical contrast only).",
         "REFUSE exported Polymer EDS element maps (Z07_N..Z54_Xe): raw 90x90x2048 spectral cube proves Z13_Al correlates r=0.921 with raw Si Ka (1.74 keV), Z14_Si is noise (r=-0.011), Al Ka has no local peak, and 11/12 exported maps are phantom noise.",
-        "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~72.4M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
+        "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~64.5M raw Si Ka net cts vs 0.1 mean C Ka cts/px)."
       ],
       "literature_citations": [
         {

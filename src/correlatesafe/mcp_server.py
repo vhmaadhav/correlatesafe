@@ -101,7 +101,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "sample_id": {"type": "string", "enum": ["brass", "polymer_fine", "polymer_broad", "wire"]},
+                "sample_id": {"type": "string", "enum": ["brass", "polymer_fine", "polymer_broad", "wire", "any"]},
                 "claim": {"type": "string"},
             },
             "required": ["sample_id", "claim"],
@@ -183,6 +183,24 @@ def _score_tiles_for_query(
     return out
 
 
+def _drift_summary(drift: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Nested (out-of-fold) LOQO-CV numbers and SEM-check accept flags; the optimistic number is shown separately."""
+    if not drift:
+        return None
+    nested = drift.get("nested_cv") or {}
+    sem = drift.get("independent_sem_check") or {}
+    return {
+        "non_rigid_accepted": drift.get("non_rigid_accepted"),
+        "nested_rigid_zncc": nested.get("rigid_zncc"),
+        "nested_selected_zncc": nested.get("selected_zncc"),
+        "nested_zncc_gain": nested.get("zncc_gain"),
+        "failing_folds": drift.get("failing_folds", []),
+        "optimistic_selected_zncc_not_for_gate": drift.get("optimistic_selected_loqo_zncc"),
+        "sem_check_multichannel_accepted": (sem.get("sem_check_multichannel_placement") or {}).get("accepted"),
+        "sem_check_se_only_accepted": (sem.get("sem_check_se_only_placement") or {}).get("accepted"),
+    }
+
+
 class CorrelateSafeToolRuntime:
     """In-process execution engine for all 7 CorrelateSafe MCP tools."""
 
@@ -230,7 +248,8 @@ class CorrelateSafeToolRuntime:
                 raise ValueError("top_k must be between 1 and 10")
             return self._recommend_next_scan(sid, q, raw_k)
         if name == "verify_scientific_claim":
-            sid = self._validate_sample(args)
+            # "any" = specimen unknown: the verifier evaluates the union of every specimen's rules.
+            sid = "any" if args.get("sample_id") == "any" else self._validate_sample(args)
             cl = args.get("claim")
             if not isinstance(cl, str):
                 raise ValueError("verify_scientific_claim requires string claim")
@@ -270,10 +289,15 @@ class CorrelateSafeToolRuntime:
             "sample_id": sample_id,
             "alignments": alns,
             "nonrigid_drift": drift,
+            "drift_summary": _drift_summary(drift),
             "bsd_audit_summary": {
                 "has_bsd": bsd.get("has_bsd") if bsd else False,
                 "slope_r2_nominal_trace": bsd.get("slope_r2_nominal_trace") if bsd else None,
                 "slope_r2_aligned_trace": bsd.get("slope_r2_aligned_trace") if bsd else None,
+                "slope_r2_aligned_trace_is_in_sample": bsd.get("slope_r2_aligned_trace_is_in_sample") if bsd else None,
+                "slope_r2_crossfit_trace": bsd.get("slope_r2_crossfit_trace") if bsd else None,
+                "afm_hysteresis_floor_rmse_nm": bsd.get("afm_hysteresis_floor_rmse_nm") if bsd else None,
+                "full_band": ((bsd.get("frequency_bands") or {}).get("full_band")) if bsd else None,
                 "frequency_bands": bsd.get("frequency_bands") if bsd else None,
                 "error_budget": bsd.get("error_budget") if bsd else None,
                 "honest_verdict": bsd.get("honest_verdict") if bsd else f"No BSD audit for {base}",
@@ -297,7 +321,29 @@ class CorrelateSafeToolRuntime:
                 return {"sample_id": sample_id, "has_raw_cube": False}
         else:
             note = "Verified directly from raw 90x90x2048 FusionScope spectral cube."
-        return {"sample_id": sample_id, "has_raw_cube": True, "note": note, "spectral_audit": spec}
+        return {
+            "sample_id": sample_id,
+            "has_raw_cube": True,
+            "note": note,
+            "eds_summary": {
+                "confirmed_elements": spec.get("confirmed_elements", []),
+                "trace_elements": spec.get("trace_elements", []),
+                "fit_reduced_chi2": spec.get("fit_reduced_chi2"),
+                "lines": [
+                    {
+                        "line_id": ln.get("line_id"),
+                        "element": ln.get("element"),
+                        "fit_status": ln.get("fit_status"),
+                        "fit_net_counts": ln.get("fit_net_counts"),
+                        "fit_sigma": ln.get("fit_sigma"),
+                        "fit_significance": ln.get("fit_significance"),
+                    }
+                    for ln in spec.get("lines", [])
+                ],
+            },
+            "spectral_audit": spec,
+        }
+
 
     def _inspect_region(self, sample_id: str, x_um: float, y_um: float) -> Dict[str, Any]:
         spec = self.report.get("specimens", {}).get(sample_id, {})

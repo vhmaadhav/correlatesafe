@@ -57,10 +57,10 @@ def plot_fig1_alignment_audit(
     b_aln = alignments["brass:afm_to_sem_bsd"]
 
     axes[0, 0].imshow(b_sem, cmap="gray")
-    axes[0, 0].set_title("Brass: SEM Secondary Electron (27.9 um)")
+    axes[0, 0].set_title(f"Brass: SEM Secondary Electron ({samples['brass'].get('sem_se').width_um:.1f} um)")
     axes[0, 1].imshow(b_sem, cmap="gray")
     axes[0, 1].imshow(np.ma.masked_invalid(b_ship), cmap="magma", alpha=0.55)
-    axes[0, 1].set_title(f"Brass: Shipped Manual AFM (R2={b_aln.score_nominal:.3f})")
+    axes[0, 1].set_title(f"Brass: Shipped Manual AFM (ZNCC={b_aln.score_nominal:.3f})")
     axes[0, 2].imshow(b_sem, cmap="gray")
     axes[0, 2].imshow(np.ma.masked_invalid(b_corr), cmap="magma", alpha=0.55)
     axes[0, 2].set_title(
@@ -145,8 +145,8 @@ def plot_fig2_spectral_audit(
     e_b = b_cube.energy_eV / 1000.0
     e_p = p_cube.energy_eV / 1000.0
     mask_e = e_b <= 12.0
-    ax_spec.semilogy(e_b[mask_e], np.maximum(b_cube.cumulative_counts[mask_e], 1.0), label="Brass (59.8M cts)", color="#2563eb", lw=1.4)
-    ax_spec.semilogy(e_p[mask_e], np.maximum(p_cube.cumulative_counts[mask_e], 1.0), label="Polymer Fine (80.8M cts, 4050s)", color="#dc2626", lw=1.4, alpha=0.88)
+    ax_spec.semilogy(e_b[mask_e], np.maximum(b_cube.cumulative_counts[mask_e], 1.0), label=f"Brass ({b_cube.cumulative_counts.sum() / 1e6:.1f}M cts)", color="#2563eb", lw=1.4)
+    ax_spec.semilogy(e_p[mask_e], np.maximum(p_cube.cumulative_counts[mask_e], 1.0), label=f"Polymer Fine ({p_cube.cumulative_counts.sum() / 1e6:.1f}M cts, {(p_cube.real_time_s or 0.0):.0f}s)", color="#dc2626", lw=1.4, alpha=0.88)
     p_si_net = next((l.net_counts for l in spectral_reports["polymer_fine"].lines if l.line_id == "Si_Ka"), 0.0)
     for ev, lbl, col in [(0.93, "Cu L", "#1d4ed8"), (1.74, f"Si Ka (Polymer {p_si_net/1e6:.1f}M net!)", "#b91c1c"), (8.05, "Cu Ka", "#1d4ed8"), (8.64, "Zn Ka", "#1d4ed8")]:
         ax_spec.axvline(ev, color=col, ls=":", alpha=0.6)
@@ -167,8 +167,12 @@ def plot_fig2_spectral_audit(
     ax_bar.barh(y_pos, corrs, color=colors)
     ax_bar.set_yticks(y_pos)
     ax_bar.set_yticklabels(names, fontsize=8.5)
-    ax_bar.set_xlabel("Max Pearson r vs. Confirmed Raw-Cube Peak (Si Ka 1.74 keV)")
-    ax_bar.set_title("Polymer Exported EDS Audit: Z13_Al = Si Ka (r=0.921!), 11/12 = Phantom Noise")
+    _z13 = next((ea for ea in p_rep.export_audits if ea.channel_name == "eds_element_map_Z13_Al"), None)
+    _z14 = next((ea for ea in p_rep.export_audits if ea.channel_name == "eds_element_map_Z14_Si"), None)
+    _n_ph = sum(1 for ea in p_rep.export_audits if ea.verdict == "PHANTOM_NOISE_MAP")
+    _z13_txt = f"Z13_Al ~ {_z13.best_matching_element} (r={_z13.best_corr:.2f})" if _z13 else "Z13_Al n/a"
+    ax_bar.set_xlabel("Max Pearson r vs. fitted raw-cube line map")
+    ax_bar.set_title(f"Polymer Exported EDS Audit: {_z13_txt}; {_n_ph}/{len(p_rep.export_audits)} PHANTOM_NOISE")
     ax_bar.axvline(0.7, color="#dc2626", ls="--", alpha=0.6)
     ax_bar.invert_yaxis()
     ax_bar.grid(True, axis="x", alpha=0.25)
@@ -184,8 +188,8 @@ def plot_fig2_spectral_audit(
 
     panels = [
         (p_raw_si, "Polymer Raw Cube: Si Ka (1.74 keV)", "inferno"),
-        (p_z13, "Exported 'Z13_Al' (r=+0.921 vs Si!)", "inferno"),
-        (p_z14, "Exported 'Z14_Si' (r=-0.006 NOISE)", "inferno"),
+        (p_z13, f"Exported 'Z13_Al' (r={_z13.best_corr:+.2f} vs {_z13.best_matching_element})" if _z13 else "Exported 'Z13_Al'", "inferno"),
+        (p_z14, f"Exported 'Z14_Si' (r={_z14.best_corr:+.2f} {_z14.verdict})" if _z14 else "Exported 'Z14_Si'", "inferno"),
         (b_ratio, "Brass Raw Cube: Cu/(Cu+Zn) Ka Ratio", "coolwarm"),
     ]
     for idx, (arr, title, cm) in enumerate(panels):
@@ -321,28 +325,29 @@ def plot_fig5_bsd_audit(
         plt.colorbar(im0, ax=axes[row, 0], fraction=0.046, pad=0.03, label="um")
 
         im1 = axes[row, 1].imshow(saved_c, cmap="viridis", vmin=np.nanpercentile(saved_c, 2), vmax=np.nanpercentile(saved_c, 98))
-        axes[row, 1].set_title(f"Saved BSD Height\n(r={res.saved_bsd_height_corr_r:.2f}, OOS RMSE={res.saved_bsd_height_rmse_nm:.0f}nm)", fontsize=9.5)
+        axes[row, 1].set_title(f"Saved BSD Height\n(r={res.saved_bsd_height_corr_r:.2f}, cross-fit RMSE={res.saved_bsd_height_rmse_nm:.1f}nm)", fontsize=9.5)
         plt.colorbar(im1, ax=axes[row, 1], fraction=0.046, pad=0.03, label="um")
 
         im2 = axes[row, 2].imshow(err_c, cmap="hot", vmin=0, vmax=np.nanpercentile(err_c, 96))
-        axes[row, 2].set_title(f"FC-BSD OOS Error Map\n(OOS RMSE={res.albedo_fc_height_rmse_nm:.0f}nm)", fontsize=9.5)
+        axes[row, 2].set_title(f"FC-BSD cross-fit Error Map\n(RMSE={res.albedo_fc_height_rmse_nm:.1f}nm)", fontsize=9.5)
         plt.colorbar(im2, ax=axes[row, 2], fraction=0.046, pad=0.03, label="nm")
 
         # Bar chart of R2: Nominal vs Aligned vs Half-Image CV splits
         ax_b = axes[row, 3]
-        cats = ["Nominal\n(shipped)", "Aligned\n(in-sample)", "Half-CV\nmin", "Half-CV\nmax"]
+        cats = ["Nominal\n(shipped)", "Aligned\n(in-sample)", "Cross-fit\n(held-out)", "Half-CV\nmin", "Half-CV\nmax"]
         vals = [
             res.slope_r2_nominal_trace or 0.0,
             res.slope_r2_aligned_trace or 0.0,
+            res.slope_r2_crossfit_trace or 0.0,
             res.half_image_cv_min or 0.0,
             res.half_image_cv_max or 0.0,
         ]
-        cols = ["#94a3b8", "#10b981", "#ef4444", "#f59e0b"]
+        cols = ["#94a3b8", "#10b981", "#7c3aed", "#ef4444", "#f59e0b"]
         ax_b.bar(cats, vals, color=cols)
         ax_b.axhline(0, color="black", lw=0.8)
         ax_b.set_ylim(min(-0.3, min(vals) - 0.1), max(0.65, max(vals) + 0.1))
         ax_b.set_ylabel("BSD Slope -> AFM Slope R2")
-        ax_b.set_title(f"{sid}: Alignment vs. Half-CV", fontsize=10)
+        ax_b.set_title(f"{sid}: In-sample aligned vs. cross-fit slope R2", fontsize=10)
         ax_b.grid(True, axis="y", alpha=0.25)
 
         for c in range(3):
@@ -445,7 +450,7 @@ def plot_fig6_microstructure(
     ax_d.set_xticks([])
     ax_d.set_yticks([])
     max_q_nm = max((float(np.hypot(qv["residual_dx_nm"], qv["residual_dy_nm"])) for qv in qvecs), default=0.0)
-    ax_d.set_title(f"Polymer Fine: 2x2 Quadrant Slow-Scan Drift\n(Max quadrant shift ~{max_q_nm:.0f} nm; 4x4 peak ~510 nm)", fontsize=9.2)
+    ax_d.set_title(f"Polymer Fine: 2x2 Quadrant Slow-Scan Drift\n(Max quadrant residual shift {max_q_nm:.0f} nm)", fontsize=9.2)
 
     # [1,1] Wire 60 um Cu / Nb3Sn / Ta segmentation
     cm_w60 = ListedColormap(["#0f172a", "#f59e0b", "#38bdf8", "#ef4444"])
@@ -567,16 +572,16 @@ def plot_fig7_drift_and_bsd_physics(
     w = 0.36
     pf_vals = [drifts["polymer_fine"].model_comparison[m]["loqo_zncc"] for m in models]
     pb_vals = [drifts["polymer_broad"].model_comparison[m]["loqo_zncc"] for m in models]
-    ax.bar(x - w / 2, pf_vals, w, color="#2563eb", label="Polymer Fine (33.3 min)")
-    ax.bar(x + w / 2, pb_vals, w, color="#10b981", label="Polymer Broad (33.3 min)")
+    ax.bar(x - w / 2, pf_vals, w, color="#2563eb", label=f"Polymer Fine ({drifts['polymer_fine'].scan_duration_min or 0:.1f} min)")
+    ax.bar(x + w / 2, pb_vals, w, color="#10b981", label=f"Polymer Broad ({drifts['polymer_broad'].scan_duration_min or 0:.1f} min)")
     for i, (a, b) in enumerate(zip(pf_vals, pb_vals)):
         ax.text(i - w / 2, a + 0.015, f"{a:.2f}", ha="center", va="bottom", fontsize=7.5, fontweight="bold")
         ax.text(i + w / 2, b + 0.015, f"{b:.2f}", ha="center", va="bottom", fontsize=7.5)
     ax.set_xticks(x)
     ax.set_xticklabels(mlbls, fontsize=8.5)
     ax.set_ylim(0, 1.02)
-    ax.set_ylabel("Held-Out LOQO-CV ZNCC")
-    ax.set_title("LOQO-CV Non-Rigid AFM Drift Selection\n(Brass rightly keeps Rigid; Polymer accepts creep)")
+    ax.set_ylabel("LOQO-CV ZNCC (optimistic, non-nested)")
+    ax.set_title("Optimistic (non-nested) LOQO-CV ZNCC by model\n(the accept gate uses nested out-of-fold numbers only)")
     ax.legend(fontsize=8, loc="lower right")
     ax.grid(axis="y", alpha=0.25)
 
@@ -599,7 +604,10 @@ def plot_fig7_drift_and_bsd_physics(
     ax.set_ylim(1.15, -1.15)
     ax.set_xlabel("Fast-scan X (normalized)")
     ax.set_ylabel("Slow-scan Y (top -> bottom)")
-    ax.set_title(f"Polymer Fine 4x4 Piezo/Thermal Creep Field\nOut-of-sample err: {pf_d.rigid_loqo_mean_err_nm:.0f} -> {pf_d.selected_loqo_mean_err_nm:.0f} nm")
+    _ne = pf_d.nested_cv or {}
+    _re = _ne.get("rigid_mean_err_nm") or float("nan")
+    _se = _ne.get("selected_mean_err_nm") or float("nan")
+    ax.set_title(f"Polymer Fine 4x4 Piezo/Thermal Creep Field\nNested out-of-fold err: {_re:.0f} -> {_se:.0f} nm")
     ax.legend(fontsize=7.8, loc="upper left")
 
     # [0,2] Spatial-Frequency Band-Pass 3D Height Accuracy (True physical wavelengths, NaN-aware)
@@ -640,7 +648,7 @@ def plot_fig7_drift_and_bsd_physics(
     ax.set_xticklabels(slbls, fontsize=8.5)
     ax.set_ylim(0, max(hi_e) * 1.28)
     ax.set_ylabel("Out-of-Sample AFM Error (nm)")
-    ax.set_title("Pure-BSD Uncertainty Calibration (n=3)\n(Zero AFM pixels/scalars; flags OOS error)")
+    ax.set_title(f"Pure-BSD Uncertainty Calibration (n={len(sids_bsd)})\n(No AFM pixels in the uncertainty map; see JSON for cross-fit status)")
     ax.legend(fontsize=7.8, loc="upper right")
     ax.grid(axis="y", alpha=0.25)
 
@@ -665,7 +673,7 @@ def plot_fig7_drift_and_bsd_physics(
     ax.set_xticklabels(s4_lbl, fontsize=8.5)
     ax.set_ylim(0, 126)
     ax.set_ylabel("NormRecall@20% Budget (%)")
-    ax.set_title("Modality Ablation @ 20% Budget (Point Est.)\n(Beats Grid/Random; level/ahead of SE-only)")
+    ax.set_title("Modality Ablation @ 20% Budget (point estimates)\n(2x2 block-bootstrap CIs in JSON, planner tab)")
     ax.legend(fontsize=7.1, ncol=2, loc="upper right")
     ax.grid(axis="y", alpha=0.25)
 
@@ -683,7 +691,7 @@ def plot_fig7_drift_and_bsd_physics(
     ax.set_xticklabels(["Brass", "Poly Fine\n(FIRE)", "Poly Broad\n(FIRE)", "Wire\n(nominal)"], fontsize=8.2)
     ax.set_ylim(0, max(eq_t) * 1.28)
     ax.set_ylabel("Instrument Time (minutes)")
-    ax.set_title("Time-to-Discovery Speedup vs. Blind Random\n(Wire = nominal; Poly avoids 67.5m EDS)")
+    ax.set_title("Time-to-Discovery Speedup vs. Blind Random\n(Wire = nominal; Polymer avoids full-field EDS)")
     ax.legend(fontsize=7.5, loc="upper right")
     ax.grid(axis="y", alpha=0.25)
 

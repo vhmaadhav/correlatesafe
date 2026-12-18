@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import ndimage as nd
+from scipy import stats as sps
 
 from .attribution import AlignedStack, DetectedFeature, _highpass_nan, _robust_z, verify_scientific_claim
 
@@ -156,10 +157,26 @@ class BudgetCurveResult:
     se_norm_recall_at_20pct: float
     ci95_correlatesafe_20pct: Tuple[float, float] = (0.0, 0.0)
     ci95_delta_vs_se_20pct: Tuple[float, float] = (0.0, 0.0)
-    boot_win_or_tie_rate_vs_se: float = 0.0
+    boot_win_or_tie_rate_vs_se: float = 0.0  # LEGACY: i.i.d. bootstrap, ties counted as wins; use boot_p_* instead
     estimated_time_saved_note: str = ""
     ablation_at_20pct: Dict[str, Dict[str, object]] = field(default_factory=dict)
     acquisition_time_model: Dict[str, object] = field(default_factory=dict)
+    iid_ci95_correlatesafe_20pct: Tuple[float, float] = (0.0, 0.0)
+    iid_ci95_delta_vs_se_20pct: Tuple[float, float] = (0.0, 0.0)
+    iid_ci95_se_only_20pct: Tuple[float, float] = (0.0, 0.0)
+    ci95_se_only_20pct: Tuple[float, float] = (0.0, 0.0)
+    boot_p_win_vs_se: float = 0.0
+    boot_p_tie_vs_se: float = 0.0
+    boot_p_loss_vs_se: float = 0.0
+    ci95_block4x4_correlatesafe_20pct: Tuple[float, float] = (0.0, 0.0)
+    ci95_block4x4_delta_vs_se_20pct: Tuple[float, float] = (0.0, 0.0)
+    block4x4_p_win_vs_se: float = 0.0
+    block4x4_p_tie_vs_se: float = 0.0
+    block4x4_p_loss_vs_se: float = 0.0
+    bootstrap_scheme: Dict[str, object] = field(default_factory=dict)
+    channel_ablation_at_20pct: Dict[str, object] = field(default_factory=dict)
+    channel_ablation_budget_curves: Dict[str, List[float]] = field(default_factory=dict)
+    where_bsd_adds_value: Dict[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -179,6 +196,22 @@ class BudgetCurveResult:
             "estimated_time_saved_note": self.estimated_time_saved_note,
             "ablation_at_20pct": self.ablation_at_20pct,
             "acquisition_time_model": self.acquisition_time_model,
+            "iid_ci95_correlatesafe_20pct": [round(self.iid_ci95_correlatesafe_20pct[0], 4), round(self.iid_ci95_correlatesafe_20pct[1], 4)],
+            "iid_ci95_delta_vs_se_20pct": [round(self.iid_ci95_delta_vs_se_20pct[0], 4), round(self.iid_ci95_delta_vs_se_20pct[1], 4)],
+            "iid_ci95_se_only_20pct": [round(self.iid_ci95_se_only_20pct[0], 4), round(self.iid_ci95_se_only_20pct[1], 4)],
+            "ci95_se_only_20pct": [round(self.ci95_se_only_20pct[0], 4), round(self.ci95_se_only_20pct[1], 4)],
+            "boot_p_win_vs_se": round(self.boot_p_win_vs_se, 4),
+            "boot_p_tie_vs_se": round(self.boot_p_tie_vs_se, 4),
+            "boot_p_loss_vs_se": round(self.boot_p_loss_vs_se, 4),
+            "ci95_block4x4_correlatesafe_20pct": [round(self.ci95_block4x4_correlatesafe_20pct[0], 4), round(self.ci95_block4x4_correlatesafe_20pct[1], 4)],
+            "ci95_block4x4_delta_vs_se_20pct": [round(self.ci95_block4x4_delta_vs_se_20pct[0], 4), round(self.ci95_block4x4_delta_vs_se_20pct[1], 4)],
+            "block4x4_p_win_vs_se": round(self.block4x4_p_win_vs_se, 4),
+            "block4x4_p_tie_vs_se": round(self.block4x4_p_tie_vs_se, 4),
+            "block4x4_p_loss_vs_se": round(self.block4x4_p_loss_vs_se, 4),
+            "bootstrap_scheme": self.bootstrap_scheme,
+            "channel_ablation_at_20pct": self.channel_ablation_at_20pct,
+            "channel_ablation_budget_curves": self.channel_ablation_budget_curves,
+            "where_bsd_adds_value": self.where_bsd_adds_value,
         }
 
 
@@ -409,6 +442,90 @@ def plan_next_measurements(
     }
 
 
+# Survey-score weights per specimen, copied verbatim from the survey_score_map definition in
+# evaluate_retrospective_budget_curve. Feature-subset ablations reuse these weights (no re-tuning).
+_FULL_SURVEY_WEIGHTS: Dict[str, Dict[str, float]] = {
+    "brass": {"se_grad": 0.20, "bsd_h": 0.45, "bsd_slope": 0.35},
+    "polymer": {"se_grad": 0.35, "bsd_slope": 0.35, "bsd_comp": 0.30},
+}
+_BOOT_SEED = 42
+_IID_RESAMPLES = 1000  # legacy i.i.d. bootstrap (kept under iid_ keys)
+_BLOCK_RESAMPLES = 2000  # primary spatial block bootstrap
+_BLOCK_SIZE_PRIMARY = 2  # 2x2 tiles
+_BLOCK_SIZE_SENSITIVITY = 4  # 4x4 tiles (2x2 superblock)
+_BUDGETS = [0.10, 0.20, 0.30, 0.40, 0.50]
+
+
+def _ci95(values) -> Tuple[float, float]:
+    arr = np.asarray(values, dtype=float)
+    return (float(np.percentile(arr, 2.5)), float(np.percentile(arr, 97.5)))
+
+
+def _win_tie_loss(delta, eps: float = 1e-12) -> Tuple[float, float, float]:
+    """Fractions of paired resamples where the method beats / ties / loses to the baseline."""
+    d = np.asarray(delta, dtype=float)
+    n = d.size
+    n_win = int(np.sum(d > eps))
+    n_loss = int(np.sum(d < -eps))
+    n_tie = n - n_win - n_loss
+    return n_win / n, n_tie / n, n_loss / n
+
+
+def _topk_norm_recall(score: np.ndarray, crit_idx: set, n_crit: int, k: int) -> float:
+    """Hits in the top-k survey-ranked tiles, normalized by the max achievable at that budget."""
+    order = np.argsort(score)[::-1][:k]
+    hits = sum(1 for i in order if int(i) in crit_idx)
+    max_k = min(k, n_crit) / n_crit
+    return (hits / n_crit) / max(max_k, 1e-9)
+
+
+def _tile_p90_scores(weights: Dict[str, float], comp_maps: Dict[str, np.ndarray], boxes) -> np.ndarray:
+    """Per-tile 90th percentile of the weighted sum of pixel channel maps (same pipeline as the full score)."""
+    first = next(iter(comp_maps.values()))
+    mix = np.zeros(first.shape, dtype=np.float32)
+    for name, w in weights.items():
+        mix = mix + np.float32(w) * comp_maps[name].astype(np.float32)
+    return np.array([float(np.percentile(mix[y0:y1, x0:x1][m], 90)) for (y0, y1, x0, x1, m) in boxes], dtype=float)
+
+
+def _block_ids_for_tiles(tile_rc: List[Tuple[int, int]], grid_n: int, block: int) -> np.ndarray:
+    n_block_cols = (grid_n + block - 1) // block
+    return np.array([(gy // block) * n_block_cols + (gx // block) for gy, gx in tile_rc], dtype=int)
+
+
+def _block_bootstrap_recalls(
+    tile_gt: np.ndarray,
+    methods: Dict[str, np.ndarray],
+    block_ids: np.ndarray,
+    n_boot: int,
+    seed: int,
+    frac: float,
+    budget: float = 0.20,
+) -> Dict[str, np.ndarray]:
+    """Spatial block bootstrap. Each resample draws as many blocks as exist (with replacement) and keeps
+    every member tile of each drawn block. Partial blocks (tiles removed by the coverage filter) contribute
+    only their surviving tiles; blocks with no surviving tiles are not in the pool. Per resample the
+    critical set is the top round(M*frac) tiles by target and the survey budget is round(M*budget), where
+    M is the resample size, so normalization matches the point estimate."""
+    rng = np.random.default_rng(seed)
+    members = [np.flatnonzero(block_ids == b) for b in np.unique(block_ids)]
+    n_blocks = len(members)
+    out = {name: np.empty(n_boot, dtype=float) for name in methods}
+    for r in range(n_boot):
+        drawn = rng.integers(0, n_blocks, size=n_blocks)
+        idx = np.concatenate([members[b] for b in drawn])
+        m_tot = int(idx.size)
+        n_c = max(1, int(round(m_tot * frac)))
+        k = max(1, int(round(m_tot * budget)))
+        crit = set(np.argsort(tile_gt[idx])[::-1][:n_c].tolist())
+        for name, sc in methods.items():
+            top = np.argsort(sc[idx])[::-1][:k]
+            hits = sum(1 for i in top if int(i) in crit)
+            max_k = min(k, n_c) / n_c
+            out[name][r] = (hits / n_c) / max(max_k, 1e-9)
+    return out
+
+
 def evaluate_retrospective_budget_curve(
     stack: AlignedStack,
     grid_n: int = 8,
@@ -420,6 +537,10 @@ def evaluate_retrospective_budget_curve(
     rank tiles inside the verified AFM/FIRE/EDS ground-truth region, then measures
     what fraction of truly critical slow-modality tiles are recovered at budgets
     10%, 20%, 30%, 40%, 50% compared to random and SE-intensity-only baselines.
+
+    Uncertainty: primary 95% CIs and win/tie/loss rates come from a spatial 2x2-tile
+    block bootstrap (2,000 resamples, seed 42). The legacy i.i.d. tile bootstrap is
+    kept under iid_ keys. A 4x4-tile block variant is reported as a sensitivity check.
     """
     ch = stack.channels
     afm_m = stack.masks["afm"]
@@ -434,6 +555,8 @@ def evaluate_retrospective_budget_curve(
 
     bsd_only_map: Optional[np.ndarray] = None
     eds_only_map: Optional[np.ndarray] = None
+    # Per-channel maps feeding the feature-subset ablation (same definitions as the survey score).
+    comp_maps: Dict[str, np.ndarray] = {}
 
     if "bsd_ne" in ch:
         q_sum = ch["bsd_ne"] + ch["bsd_nw"] + ch["bsd_se"] + ch["bsd_sw"]
@@ -443,6 +566,7 @@ def evaluate_retrospective_budget_curve(
         bsd_slope = np.abs(_robust_z(np.hypot(nd.gaussian_filter(ax, 3.0), nd.gaussian_filter(ay, 3.0))))
         bsd_comp_z = np.abs(_robust_z(_highpass_nan(ch["bsd_comp"], 35.0)))
         bsd_h_z = np.abs(_robust_z(_highpass_nan(ch["bsd_height_saved"], 35.0))) if "bsd_height_saved" in ch else bsd_slope
+        comp_maps = {"se_grad": se_grad, "bsd_h": bsd_h_z, "bsd_slope": bsd_slope, "bsd_comp": bsd_comp_z}
         if stack.sample_id == "brass":
             bsd_only_map = 0.55 * bsd_h_z + 0.45 * bsd_slope
             survey_score_map = 0.45 * bsd_h_z + 0.35 * bsd_slope + 0.20 * se_grad
@@ -498,6 +622,8 @@ def evaluate_retrospective_budget_curve(
     tw = max(16, (x_max - x_min) // grid_n)
 
     tile_gt, tile_cs, tile_se, tile_bsd, tile_eds = [], [], [], [], []
+    tile_rc: List[Tuple[int, int]] = []  # (gy, gx) grid coordinates of each kept tile
+    tile_boxes: List[Tuple[int, int, int, int, np.ndarray]] = []  # slices + valid-pixel mask per kept tile
     for gy in range(grid_n):
         for gx in range(grid_n):
             y0, y1 = y_min + gy * th, min(y_max, y_min + (gy + 1) * th)
@@ -505,6 +631,8 @@ def evaluate_retrospective_budget_curve(
             m_sub = eval_mask[y0:y1, x0:x1]
             if m_sub.mean() < 0.85:
                 continue
+            tile_rc.append((gy, gx))
+            tile_boxes.append((y0, y1, x0, x1, m_sub))
             tile_gt.append(float(np.percentile(gt_map[y0:y1, x0:x1][m_sub], 90)))
             tile_cs.append(float(np.mean(survey_score_map[y0:y1, x0:x1][m_sub])) if stack.sample_id == "wire" else float(np.percentile(survey_score_map[y0:y1, x0:x1][m_sub], 90)))
             tile_se.append(float(np.std(se[y0:y1, x0:x1][m_sub])))
@@ -525,7 +653,7 @@ def evaluate_retrospective_budget_curve(
     order_cs = np.argsort(tile_cs)[::-1]
     order_se = np.argsort(tile_se)[::-1]
 
-    budgets = [0.10, 0.20, 0.30, 0.40, 0.50]
+    budgets = list(_BUDGETS)
     rec_cs, rec_se, rec_rand = [], [], []
     for b in budgets:
         k = max(1, int(round(n_tiles * b)))
@@ -545,11 +673,11 @@ def evaluate_retrospective_budget_curve(
     grid_sel = np.linspace(0, n_tiles - 1, k20, dtype=int).tolist()
     norm_grid_20 = (sum(1 for i in grid_sel if int(i) in crit_idx) / n_crit) / max(max_at_20, 1e-9)
 
-    # 1,000-resample paired bootstrap 95% CIs across all available modality ablations
-    rng = np.random.default_rng(42)
+    # ---- Legacy i.i.d. tile bootstrap (1,000 resamples, seed 42): kept verbatim under iid_ keys ----
+    rng = np.random.default_rng(_BOOT_SEED)
     b_cs_list, b_se_list, b_delta_list, b_bsd_list, b_eds_list = [], [], [], [], []
     wins_or_ties = 0
-    for _ in range(1000):
+    for _ in range(_IID_RESAMPLES):
         idx = rng.integers(0, n_tiles, size=n_tiles)
         gt_b = tile_gt[idx]
         cs_b = tile_cs[idx]
@@ -570,34 +698,108 @@ def evaluate_retrospective_budget_curve(
         if tile_eds_arr is not None:
             o_eds = np.argsort(tile_eds_arr[idx])[::-1][:k20]
             b_eds_list.append(sum(1 for i in o_eds if int(i) in crit_b) / n_crit / max(max_at_20, 1e-9))
+    iid_ci_cs = _ci95(b_cs_list)
+    iid_ci_se = _ci95(b_se_list)
+    iid_ci_delta = _ci95(b_delta_list)
+    iid_win_or_tie = wins_or_ties / float(_IID_RESAMPLES)
 
-    ci_cs = (float(np.percentile(b_cs_list, 2.5)), float(np.percentile(b_cs_list, 97.5)))
-    ci_se = (float(np.percentile(b_se_list, 2.5)), float(np.percentile(b_se_list, 97.5)))
-    ci_delta = (float(np.percentile(b_delta_list, 2.5)), float(np.percentile(b_delta_list, 97.5)))
-    win_rate = wins_or_ties / 1000.0
+    # ---- Feature-subset channels (same pipeline, full-formula weights restricted to subsets) ----
+    channel_scores: Dict[str, np.ndarray] = {}
+    channel_weights: Dict[str, Dict[str, float]] = {}
+    comp_weight_fallback = False
+    spec_key = "brass" if stack.sample_id == "brass" else "polymer"
+    if comp_maps:
+        full_w = dict(_FULL_SURVEY_WEIGHTS[spec_key])
+        topo_w = {k: v for k, v in full_w.items() if k in ("bsd_h", "bsd_slope")}
+        if "bsd_comp" in full_w:
+            comp_w = full_w["bsd_comp"]
+        else:
+            # Composition is not in the brass survey formula: equal-weight fallback (flagged in output).
+            comp_w = sum(full_w.values()) / len(full_w)
+            comp_weight_fallback = True
+        se_w = full_w["se_grad"]
+        channel_weights = {
+            "se_grad_only": {"se_grad": 1.0},
+            "bsd_comp_only": {"bsd_comp": 1.0},
+            "bsd_topo_only": dict(topo_w),
+            "se_bsd_comp": {"se_grad": se_w, "bsd_comp": comp_w},
+            "se_bsd_topo": {"se_grad": se_w, **topo_w},
+        }
+        for name, w in channel_weights.items():
+            channel_scores[name] = _tile_p90_scores(w, comp_maps, tile_boxes)
 
+    # Single-channel tile rankings (no weights) for the target-correlation explanation.
+    single_scores: Dict[str, np.ndarray] = {"se_std_intensity": tile_se}
+    for name in comp_maps:
+        single_scores[name] = _tile_p90_scores({name: 1.0}, comp_maps, tile_boxes)
+
+    # Methods entering the block bootstrap and budget curves.
+    methods: Dict[str, np.ndarray] = {"correlatesafe": tile_cs, "se_only": tile_se}
+    if tile_bsd_arr is not None:
+        methods["bsd_only"] = tile_bsd_arr
+    if tile_eds_arr is not None:
+        methods["eds_only"] = tile_eds_arr
+    methods.update(channel_scores)
+
+    block_ids_2 = _block_ids_for_tiles(tile_rc, grid_n, _BLOCK_SIZE_PRIMARY)
+    block_ids_4 = _block_ids_for_tiles(tile_rc, grid_n, _BLOCK_SIZE_SENSITIVITY)
+    n_blocks_2 = int(np.unique(block_ids_2).size)
+    n_blocks_4 = int(np.unique(block_ids_4).size)
+
+    boot2 = _block_bootstrap_recalls(tile_gt, methods, block_ids_2, _BLOCK_RESAMPLES, _BOOT_SEED, critical_top_frac)
+    boot4 = _block_bootstrap_recalls(
+        tile_gt, {"correlatesafe": tile_cs, "se_only": tile_se}, block_ids_4, _BLOCK_RESAMPLES, _BOOT_SEED, critical_top_frac
+    )
+
+    delta2 = boot2["correlatesafe"] - boot2["se_only"]
+    p2_win, p2_tie, p2_loss = _win_tie_loss(delta2)
+    delta4 = boot4["correlatesafe"] - boot4["se_only"]
+    p4_win, p4_tie, p4_loss = _win_tie_loss(delta4)
+
+    ci_cs = _ci95(boot2["correlatesafe"])
+    ci_se = _ci95(boot2["se_only"])
+    ci_delta = _ci95(delta2)
+
+    # Budget curves (point estimates) for every method at 10..50%.
+    budget_curves_ch: Dict[str, List[float]] = {}
+    for name, sc in methods.items():
+        budget_curves_ch[name] = [
+            round(_topk_norm_recall(sc, crit_idx, n_crit, max(1, int(round(n_tiles * b)))), 4) for b in budgets
+        ]
+
+    # ---- 20% ablation table ----
     ablation: Dict[str, Dict[str, object]] = {
         "random": {"norm_recall_20pct": round(min(1.0, k20 / n_tiles) / max(max_at_20, 1e-9), 4), "ci95": None, "status": "analytic_baseline"},
         "uniform_grid": {"norm_recall_20pct": round(norm_grid_20, 4), "ci95": None, "status": "deterministic_grid"},
-        "se_only": {"norm_recall_20pct": round(norm_se_20, 4), "ci95": [round(ci_se[0], 4), round(ci_se[1], 4)], "status": "available"},
+        "se_only": {
+            "norm_recall_20pct": round(norm_se_20, 4),
+            "ci95": [round(ci_se[0], 4), round(ci_se[1], 4)],
+            "iid_ci95": [round(iid_ci_se[0], 4), round(iid_ci_se[1], 4)],
+            "ci95_method": "block_2x2_tiles",
+            "status": "available",
+        },
     }
     if tile_bsd_arr is not None:
-        o_bsd_full = np.argsort(tile_bsd_arr)[::-1][:k20]
-        norm_bsd_20 = (sum(1 for i in o_bsd_full if int(i) in crit_idx) / n_crit) / max(max_at_20, 1e-9)
+        norm_bsd_20 = _topk_norm_recall(tile_bsd_arr, crit_idx, n_crit, k20)
+        ci_bsd = _ci95(boot2["bsd_only"])
         ablation["bsd_only"] = {
             "norm_recall_20pct": round(norm_bsd_20, 4),
-            "ci95": [round(float(np.percentile(b_bsd_list, 2.5)), 4), round(float(np.percentile(b_bsd_list, 97.5)), 4)],
+            "ci95": [round(ci_bsd[0], 4), round(ci_bsd[1], 4)],
+            "iid_ci95": [round(float(np.percentile(b_bsd_list, 2.5)), 4), round(float(np.percentile(b_bsd_list, 97.5)), 4)],
+            "ci95_method": "block_2x2_tiles",
             "status": "available",
         }
     else:
         ablation["bsd_only"] = {"norm_recall_20pct": None, "ci95": None, "status": "unavailable_no_bsd_detector"}
 
     if tile_eds_arr is not None:
-        o_eds_full = np.argsort(tile_eds_arr)[::-1][:k20]
-        norm_eds_20 = (sum(1 for i in o_eds_full if int(i) in crit_idx) / n_crit) / max(max_at_20, 1e-9)
+        norm_eds_20 = _topk_norm_recall(tile_eds_arr, crit_idx, n_crit, k20)
+        ci_eds = _ci95(boot2["eds_only"])
         ablation["eds_only"] = {
             "norm_recall_20pct": round(norm_eds_20, 4),
-            "ci95": [round(float(np.percentile(b_eds_list, 2.5)), 4), round(float(np.percentile(b_eds_list, 97.5)), 4)],
+            "ci95": [round(ci_eds[0], 4), round(ci_eds[1], 4)],
+            "iid_ci95": [round(float(np.percentile(b_eds_list, 2.5)), 4), round(float(np.percentile(b_eds_list, 97.5)), 4)],
+            "ci95_method": "block_2x2_tiles",
             "status": "available_but_67.5min_cost",
         }
     elif stack.sample_id.startswith("polymer"):
@@ -608,10 +810,110 @@ def evaluate_retrospective_budget_curve(
     ablation["correlatesafe"] = {
         "norm_recall_20pct": round(norm_cs_20, 4),
         "ci95": [round(ci_cs[0], 4), round(ci_cs[1], 4)],
+        "iid_ci95": [round(iid_ci_cs[0], 4), round(iid_ci_cs[1], 4)],
+        "ci95_method": "block_2x2_tiles",
         "status": "full_multimodal_survey",
     }
 
-    # Real FusionScope instrument time-to-discovery model
+    # Feature-subset channel ablation at 20% (point estimate, block CIs, paired delta vs SE-only).
+    full_top20 = set(np.argsort(tile_cs)[::-1][:k20].tolist())
+    channel_ablation: Dict[str, Dict[str, object]] = {}
+    if comp_maps:
+        def _subset_entry(name: str, status: str, weights: Optional[Dict[str, float]]) -> Dict[str, object]:
+            sc = methods[name] if name in methods else channel_scores[name]
+            norm_pt = _topk_norm_recall(sc, crit_idx, n_crit, k20)
+            ci = _ci95(boot2[name])
+            d = boot2[name] - boot2["se_only"]
+            d_ci = _ci95(d)
+            d_win, d_tie, d_loss = _win_tie_loss(d)
+            top = set(np.argsort(sc)[::-1][:k20].tolist())
+            jac = len(top & full_top20) / max(1, len(top | full_top20))
+            return {
+                "norm_recall_20pct": round(norm_pt, 4),
+                "ci95": [round(ci[0], 4), round(ci[1], 4)],
+                "delta_vs_se_only_20pct": round(norm_pt - norm_se_20, 4),
+                "delta_vs_se_only_ci95": [round(d_ci[0], 4), round(d_ci[1], 4)],
+                "p_win_vs_se": round(d_win, 4),
+                "p_tie_vs_se": round(d_tie, 4),
+                "p_loss_vs_se": round(d_loss, 4),
+                "jaccard_top20_vs_full": round(jac, 4),
+                "weights": weights,
+                "status": status,
+            }
+
+        for name in ("se_grad_only", "bsd_comp_only", "bsd_topo_only", "se_bsd_comp", "se_bsd_topo"):
+            channel_ablation[name] = _subset_entry(name, "available", channel_weights[name])
+        channel_ablation["se_only"] = _subset_entry("se_only", "reference_intensity_std", None)
+        if tile_bsd_arr is not None:
+            channel_ablation["bsd_only_legacy"] = _subset_entry("bsd_only", "available_legacy_weights", {"bsd_h_or_slope": 0.55, "bsd_slope_or_comp": 0.45})
+        channel_ablation["full"] = _subset_entry("correlatesafe", "full_multimodal_survey", dict(full_w))
+    else:
+        # Wire: no BSD channels, so only the SE-only reference and the full (SE) score are reported.
+        channel_ablation = {
+            "se_only": {"norm_recall_20pct": round(norm_se_20, 4), "ci95": [round(ci_se[0], 4), round(ci_se[1], 4)],
+                        "status": "reference_intensity_std"},
+            "full": {"norm_recall_20pct": round(norm_cs_20, 4), "ci95": [round(ci_cs[0], 4), round(ci_cs[1], 4)],
+                     "status": "full_multimodal_survey"},
+            "status": "unavailable_no_bsd_detector",
+        }
+
+    # ---- "Where does BSD add value" (computed from the numbers above) ----
+    where_bsd: Dict[str, object] = {"status": "unavailable_no_bsd_detector"}
+    if comp_maps:
+        singles_rho: Dict[str, float] = {}
+        for name, sc in single_scores.items():
+            rho = float(sps.spearmanr(sc, tile_gt).correlation)
+            singles_rho[name] = round(rho, 4) if np.isfinite(rho) else float("nan")
+        finite = {k: v for k, v in singles_rho.items() if np.isfinite(v)}
+        best_any = max(finite, key=lambda k: finite[k]) if finite else None
+        bsd_finite = {k: v for k, v in finite.items() if k.startswith("bsd_")}
+        best_bsd = max(bsd_finite, key=lambda k: bsd_finite[k]) if bsd_finite else None
+
+        gains = {}
+        for name in ("bsd_comp_only", "bsd_topo_only", "se_bsd_comp", "se_bsd_topo"):
+            gains[name] = channel_ablation[name]
+        gains["full"] = channel_ablation["full"]
+        best_gain_name = max(gains, key=lambda k: float(gains[k]["delta_vs_se_only_20pct"]))  # type: ignore[index]
+        best_gain = gains[best_gain_name]
+        jac_bsd_full = round(
+            len(set(np.argsort(tile_bsd_arr)[::-1][:k20].tolist()) & full_top20)
+            / max(1, len(set(np.argsort(tile_bsd_arr)[::-1][:k20].tolist()) | full_top20)),
+            4,
+        ) if tile_bsd_arr is not None else None
+
+        bsd_gain_lo = float(best_gain["delta_vs_se_only_ci95"][0])  # type: ignore[index]
+        best_gain_delta = float(best_gain["delta_vs_se_only_20pct"])  # type: ignore[index]
+        if best_gain_delta <= 0:
+            verdict = "BSD adds no gain over SE-only at 20% on this specimen (no BSD-containing subset beats SE-only point estimate)."
+        elif bsd_gain_lo > 0:
+            verdict = f"BSD adds value over SE-only at 20%: best BSD-containing subset is {best_gain_name} ({best_gain_delta:+.3f}, block CI excludes 0)."
+        else:
+            verdict = f"BSD shows a point-estimate gain over SE-only at 20% ({best_gain_name}, {best_gain_delta:+.3f}), but its block CI includes 0, so the gain is not established."
+
+        jac_txt = f"{jac_bsd_full:.2f}" if jac_bsd_full is not None else "n/a"
+        explanation = (
+            f"SE-only NormRecall@20% is {norm_se_20:.3f}; full score {norm_cs_20:.3f}; "
+            f"SE+BSD-composition {channel_ablation['se_bsd_comp']['norm_recall_20pct']:.3f}; "  # type: ignore[index]
+            f"SE+BSD-topography {channel_ablation['se_bsd_topo']['norm_recall_20pct']:.3f}. "  # type: ignore[index]
+            f"Best single channel by Spearman vs the critical-tile target is {best_any} (rho={finite.get(best_any, float('nan')):+.2f}); "
+            f"best BSD channel is {best_bsd} (rho={finite.get(best_bsd, float('nan')):+.2f}). "
+            f"BSD-only and full top-20% tile sets have Jaccard {jac_txt}. {verdict}"
+        )
+        where_bsd = {
+            "status": "computed",
+            "se_only_norm_recall_20pct": round(norm_se_20, 4),
+            "gain_vs_se_only_20pct": {
+                k: {"delta": v["delta_vs_se_only_20pct"], "ci95": v["delta_vs_se_only_ci95"]} for k, v in gains.items()
+            },
+            "spearman_vs_target_by_channel": singles_rho,
+            "best_single_channel": best_any,
+            "best_bsd_channel": best_bsd,
+            "jaccard_bsd_only_vs_full_top20": jac_bsd_full,
+            "comp_weight_fallback": comp_weight_fallback,
+            "explanation": explanation,
+        }
+
+    # ---- Real FusionScope instrument time-to-discovery model ----
     tmeta = FUSIONSCOPE_TIMING_METADATA[stack.sample_id]
     full_min = float(tmeta["full_slow_scan_s"]) / 60.0
     surv_min = float(tmeta["survey_s"]) / 60.0
@@ -634,6 +936,16 @@ def evaluate_retrospective_budget_curve(
         "provenance": tmeta["provenance"],
     }
 
+    bootstrap_scheme = {
+        "primary": {"scheme": "spatial_block_bootstrap", "block_tiles": f"{_BLOCK_SIZE_PRIMARY}x{_BLOCK_SIZE_PRIMARY}",
+                    "n_blocks": n_blocks_2, "n_resamples": _BLOCK_RESAMPLES, "seed": _BOOT_SEED},
+        "sensitivity": {"scheme": "spatial_block_bootstrap", "block_tiles": f"{_BLOCK_SIZE_SENSITIVITY}x{_BLOCK_SIZE_SENSITIVITY}",
+                        "n_blocks": n_blocks_4, "n_resamples": _BLOCK_RESAMPLES, "seed": _BOOT_SEED},
+        "legacy_iid": {"scheme": "iid_tile_bootstrap", "n_resamples": _IID_RESAMPLES, "seed": _BOOT_SEED,
+                       "note": "tiles resampled independently; ignores spatial correlation, so CIs are too narrow"},
+        "win_tie_loss": "per resample: win if delta > 1e-12, loss if delta < -1e-12, tie otherwise",
+    }
+
     return BudgetCurveResult(
         sample_id=stack.sample_id,
         target_name=target_name,
@@ -647,10 +959,26 @@ def evaluate_retrospective_budget_curve(
         se_norm_recall_at_20pct=norm_se_20,
         ci95_correlatesafe_20pct=ci_cs,
         ci95_delta_vs_se_20pct=ci_delta,
-        boot_win_or_tie_rate_vs_se=win_rate,
+        boot_win_or_tie_rate_vs_se=iid_win_or_tie,
         estimated_time_saved_note=time_note,
         ablation_at_20pct=ablation,
         acquisition_time_model=time_model,
+        iid_ci95_correlatesafe_20pct=iid_ci_cs,
+        iid_ci95_delta_vs_se_20pct=iid_ci_delta,
+        iid_ci95_se_only_20pct=iid_ci_se,
+        ci95_se_only_20pct=ci_se,
+        boot_p_win_vs_se=p2_win,
+        boot_p_tie_vs_se=p2_tie,
+        boot_p_loss_vs_se=p2_loss,
+        ci95_block4x4_correlatesafe_20pct=_ci95(boot4["correlatesafe"]),
+        ci95_block4x4_delta_vs_se_20pct=_ci95(delta4),
+        block4x4_p_win_vs_se=p4_win,
+        block4x4_p_tie_vs_se=p4_tie,
+        block4x4_p_loss_vs_se=p4_loss,
+        bootstrap_scheme=bootstrap_scheme,
+        channel_ablation_at_20pct=channel_ablation,
+        channel_ablation_budget_curves=budget_curves_ch,
+        where_bsd_adds_value=where_bsd,
     )
 
 

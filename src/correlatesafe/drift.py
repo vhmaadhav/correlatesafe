@@ -78,6 +78,11 @@ class DriftModelResult:
     model_comparison: Dict[str, Dict[str, float]] = field(default_factory=dict)
     grid_vectors: List[Dict[str, float]] = field(default_factory=list)
     verdict: str = ""
+    # Nested (outer-held-out, inner-selected) CV: the basis for non_rigid_accepted.
+    nested_cv: Dict[str, object] = field(default_factory=dict)
+    # Non-nested selection (argmax over the same LOQO folds): kept for transparency.
+    optimistic: Dict[str, object] = field(default_factory=dict)
+    failing_folds: List[int] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -105,6 +110,15 @@ class DriftModelResult:
             "model_comparison": self.model_comparison,
             "grid_vectors": self.grid_vectors,
             "verdict": self.verdict,
+            "nested_cv": self.nested_cv,
+            "optimistic": self.optimistic,
+            "failing_folds": self.failing_folds,
+            "optimistic_selected_model": self.optimistic.get("selected_model"),
+            "optimistic_accepted": self.optimistic.get("accepted"),
+            "optimistic_selected_loqo_zncc": self.optimistic.get("selected_loqo_zncc"),
+            "nested_rigid_loqo_zncc": self.nested_cv.get("rigid_zncc"),
+            "nested_selected_loqo_zncc": self.nested_cv.get("selected_zncc"),
+            "nested_zncc_gain": self.nested_cv.get("zncc_gain"),
         }
 
 
@@ -173,6 +187,183 @@ def warp_roi_with_drift(
     return np.where(valid, warped, np.nan).astype(np.float32)
 
 
+def _fin(x: float, nd_: int = 4) -> Optional[float]:
+    """Round to a JSON-safe float (None for NaN/inf)."""
+    x = float(x)
+    return round(x, nd_) if np.isfinite(x) else None
+
+
+def _quadrant_bounds(nh: int, nw: int, q: int) -> Tuple[int, int, int, int]:
+    qy0, qy1 = (0, nh // 2) if q < 2 else (nh // 2, nh)
+    qx0, qx1 = (0, nw // 2) if q % 2 == 0 else (nw // 2, nw)
+    return qy0, qy1, qx0, qx1
+
+
+def _fit_fold(
+    arr: np.ndarray,
+    ref: np.ndarray,
+    tpl: np.ndarray,
+    y0: int,
+    x0: int,
+    model: str,
+    train_quads: List[int],
+    q: int,
+) -> Optional[Tuple[np.ndarray, float]]:
+    """Fit `model` on edge-free blocks from `train_quads`, score held-out quadrant `q`.
+
+    Returns (abs residual errors in px on quadrant q blocks, quadrant ZNCC or NaN),
+    or None when the fold has too few training blocks or no test blocks.
+    """
+    nh, nw = tpl.shape
+    H, W = ref.shape
+    tr = arr[np.isin(arr[:, 5], train_quads) & (arr[:, 6] == 0)]
+    te = arr[arr[:, 5] == q]
+    if len(tr) < 4 or len(te) == 0:
+        return None
+    w = np.clip(tr[:, 4], 0.05, 1.0) ** 2
+    by, bx = _fit_weighted_poly(tr[:, 0], tr[:, 1], tr[:, 2], tr[:, 3], w, model)
+    Xte = _drift_basis(te[:, 0], te[:, 1], model)
+    errs = np.hypot(te[:, 2] - Xte @ by, te[:, 3] - Xte @ bx)
+    qy0, qy1, qx0, qx1 = _quadrant_bounds(nh, nw, q)
+    yy, xx = np.mgrid[qy0:qy1, qx0:qx1].astype(np.float64)
+    B = _drift_basis((yy / nh * 2.0 - 1.0).ravel(), (xx / nw * 2.0 - 1.0).ravel(), model)
+    dy_m = (B @ by).reshape(yy.shape)
+    dx_m = (B @ bx).reshape(xx.shape)
+    ref_samp = nd.map_coordinates(
+        ref,
+        [np.clip(y0 + yy + dy_m, 0, H - 1), np.clip(x0 + xx + dx_m, 0, W - 1)],
+        order=1,
+        mode="nearest",
+    )
+    ts = tpl[qy0:qy1, qx0:qx1]
+    z = float("nan")
+    if ref_samp.std() > 1e-9 and ts.std() > 1e-9:
+        z = float(np.corrcoef(ref_samp.ravel(), ts.ravel())[0, 1])
+    return errs, z
+
+
+def _loqo_table(
+    arr: np.ndarray,
+    ref: np.ndarray,
+    tpl: np.ndarray,
+    y0: int,
+    x0: int,
+    pool: List[int],
+) -> Dict[str, Dict[str, object]]:
+    """Leave-one-quadrant-out over `pool` for every candidate model."""
+    table: Dict[str, Dict[str, object]] = {}
+    for m in CANDIDATE_MODELS:
+        errs: List[float] = []
+        zmap: Dict[int, float] = {}
+        for q in pool:
+            r = _fit_fold(arr, ref, tpl, y0, x0, m, [p for p in pool if p != q], q)
+            if r is None:
+                continue
+            errs.extend(r[0].tolist())
+            if np.isfinite(r[1]):
+                zmap[q] = r[1]
+        table[m] = {"errs": errs, "zncc": zmap}
+    return table
+
+
+def _table_stats(entry: Dict[str, object]) -> Tuple[float, float, float]:
+    """(mean err px, median err px, mean quadrant ZNCC) for one model table entry."""
+    errs = np.asarray(entry["errs"], dtype=np.float64)
+    zs = list(entry["zncc"].values())
+    mean_px = float(errs.mean()) if errs.size else float("nan")
+    med_px = float(np.median(errs)) if errs.size else float("nan")
+    mean_z = float(np.mean(zs)) if zs else float("nan")
+    return mean_px, med_px, mean_z
+
+
+def _best_nonrigid(table: Dict[str, Dict[str, object]]) -> str:
+    def score(m: str) -> float:
+        z = _table_stats(table[m])[2]
+        return z if np.isfinite(z) else -np.inf
+
+    return max([m for m in CANDIDATE_MODELS if m != "rigid"], key=score)
+
+
+def _nested_cv(
+    arr: np.ndarray,
+    ref: np.ndarray,
+    tpl: np.ndarray,
+    y0: int,
+    x0: int,
+) -> List[Dict[str, object]]:
+    """Nested LOQO: for each outer quadrant, select the model on the other 3 only."""
+    folds: List[Dict[str, object]] = []
+    for q in range(4):
+        pool = [p for p in range(4) if p != q]
+        inner = _loqo_table(arr, ref, tpl, y0, x0, pool)
+        m_sel = _best_nonrigid(inner)
+        rig = _fit_fold(arr, ref, tpl, y0, x0, "rigid", pool, q)
+        sel = _fit_fold(arr, ref, tpl, y0, x0, m_sel, pool, q)
+        if rig is None or sel is None:
+            continue
+        folds.append(
+            {
+                "held_out_quadrant": q,
+                "selected_model": m_sel,
+                "inner_loqo_zncc": {m: _fin(_table_stats(inner[m])[2]) for m in CANDIDATE_MODELS},
+                "rigid_errs_px": rig[0].tolist(),
+                "selected_errs_px": sel[0].tolist(),
+                "rigid_zncc": float(rig[1]),
+                "selected_zncc": float(sel[1]),
+            }
+        )
+    return folds
+
+
+def _nested_summary(
+    folds: List[Dict[str, object]],
+    px_nm: float,
+    min_zncc_gain: float,
+    min_err_drop_frac: float,
+    min_fold_improvement: float = 0.005,
+) -> Dict[str, object]:
+    """Accept gate applied to nested (out-of-fold) numbers only."""
+    if not folds:
+        return {"accepted": False, "failing_folds": [0, 1, 2, 3], "folds": []}
+    rig_z = np.array([f["rigid_zncc"] for f in folds], dtype=np.float64)
+    sel_z = np.array([f["selected_zncc"] for f in folds], dtype=np.float64)
+    rig_err = np.concatenate([np.asarray(f["rigid_errs_px"]) for f in folds]) * px_nm
+    sel_err = np.concatenate([np.asarray(f["selected_errs_px"]) for f in folds]) * px_nm
+    rig_mean_z, sel_mean_z = float(rig_z.mean()), float(sel_z.mean())
+    gain = sel_mean_z - rig_mean_z
+    rig_mean_err = float(rig_err.mean()) if rig_err.size else float("nan")
+    sel_mean_err = float(sel_err.mean()) if sel_err.size else float("nan")
+    err_drop = (rig_mean_err - sel_mean_err) / max(rig_mean_err, 1e-6)
+    improved = [int(f["held_out_quadrant"]) for f in folds if f["selected_zncc"] > f["rigid_zncc"] + min_fold_improvement]
+    failing = [int(f["held_out_quadrant"]) for f in folds if int(f["held_out_quadrant"]) not in improved]
+    counts = {m: 0 for m in CANDIDATE_MODELS if m != "rigid"}
+    for f in folds:
+        counts[str(f["selected_model"])] = counts.get(str(f["selected_model"]), 0) + 1
+    accepted = bool(gain >= min_zncc_gain and err_drop >= min_err_drop_frac and len(improved) >= 3)
+    return {
+        "accepted": accepted,
+        "rigid_zncc": _fin(rig_mean_z),
+        "selected_zncc": _fin(sel_mean_z),
+        "zncc_gain": _fin(gain),
+        "rigid_mean_err_nm": _fin(rig_mean_err, 2),
+        "selected_mean_err_nm": _fin(sel_mean_err, 2),
+        "err_drop_frac": _fin(err_drop),
+        "quadrants_improved": len(improved),
+        "failing_folds": failing,
+        "selection_counts": counts,
+        "folds": [
+            {
+                "held_out_quadrant": int(f["held_out_quadrant"]),
+                "selected_model": f["selected_model"],
+                "rigid_zncc": _fin(f["rigid_zncc"]),
+                "selected_zncc": _fin(f["selected_zncc"]),
+                "inner_loqo_zncc": f["inner_loqo_zncc"],
+            }
+            for f in folds
+        ],
+    }
+
+
 def fit_and_validate_drift_from_arrays(
     ref: np.ndarray,
     tpl: np.ndarray,
@@ -230,67 +421,35 @@ def fit_and_validate_drift_from_arrays(
     n_edge = int(arr[:, 6].sum()) if len(arr) else 0
     valid_all = arr[arr[:, 6] == 0] if len(arr) else np.zeros((0, 9))
 
+    table = _loqo_table(arr, ref, tpl, y0, x0, [0, 1, 2, 3])
     model_comp: Dict[str, Dict[str, float]] = {}
     q_zncc_by_model: Dict[str, Dict[int, float]] = {}
-
     for m in CANDIDATE_MODELS:
-        errs_px: List[float] = []
-        z_map: Dict[int, float] = {}
-        for q in range(4):
-            tr = arr[(arr[:, 5] != q) & (arr[:, 6] == 0)]
-            te = arr[arr[:, 5] == q]
-            if len(tr) < 4 or len(te) == 0:
-                continue
-            w = np.clip(tr[:, 4], 0.05, 1.0) ** 2
-            by, bx = _fit_weighted_poly(tr[:, 0], tr[:, 1], tr[:, 2], tr[:, 3], w, m)
-            Xte = _drift_basis(te[:, 0], te[:, 1], m)
-            py, px = Xte @ by, Xte @ bx
-            errs_px.extend(np.hypot(te[:, 2] - py, te[:, 3] - px).tolist())
-
-            qy0, qy1 = (0, nh // 2) if q < 2 else (nh // 2, nh)
-            qx0, qx1 = (0, nw // 2) if q % 2 == 0 else (nw // 2, nw)
-            yy, xx = np.mgrid[qy0:qy1, qx0:qx1].astype(np.float64)
-            yn = (yy / nh * 2.0 - 1.0).ravel()
-            xn = (xx / nw * 2.0 - 1.0).ravel()
-            B = _drift_basis(yn, xn, m)
-            dy_m = (B @ by).reshape(yy.shape)
-            dx_m = (B @ bx).reshape(xx.shape)
-            ref_samp = nd.map_coordinates(
-                ref,
-                [np.clip(y0 + yy + dy_m, 0, H - 1), np.clip(x0 + xx + dx_m, 0, W - 1)],
-                order=1,
-                mode="nearest",
-            )
-            ts = tpl[qy0:qy1, qx0:qx1]
-            if ref_samp.std() > 1e-9 and ts.std() > 1e-9:
-                z_map[q] = float(np.corrcoef(ref_samp.ravel(), ts.ravel())[0, 1])
-
-        mean_nm = float(np.mean(errs_px) * px_nm) if errs_px else float("nan")
-        med_nm = float(np.median(errs_px) * px_nm) if errs_px else float("nan")
-        mean_z = float(np.mean(list(z_map.values()))) if z_map else float("nan")
-        q_zncc_by_model[m] = z_map
+        mean_px, med_px, mean_z = _table_stats(table[m])
+        q_zncc_by_model[m] = {int(k): float(v) for k, v in table[m]["zncc"].items()}
         model_comp[m] = {
-            "loqo_mean_err_nm": round(mean_nm, 2),
-            "loqo_median_err_nm": round(med_nm, 2),
+            "loqo_mean_err_nm": round(mean_px * px_nm, 2),
+            "loqo_median_err_nm": round(med_px * px_nm, 2),
             "loqo_zncc": round(mean_z, 4),
         }
 
     rig = model_comp["rigid"]
     rig_q = q_zncc_by_model["rigid"]
 
-    # Choose best non-rigid model strictly by held-out LOQO-CV ZNCC
-    best_nr = max(
-        [m for m in CANDIDATE_MODELS if m != "rigid"],
-        key=lambda m: model_comp[m]["loqo_zncc"],
-    )
+    # Optimistic (non-nested) selection: argmax over the same 4 folds used to score it.
+    best_nr = _best_nonrigid(table)
     nr_stats = model_comp[best_nr]
     nr_q = q_zncc_by_model[best_nr]
     zncc_gain = nr_stats["loqo_zncc"] - rig["loqo_zncc"]
     err_drop = (rig["loqo_mean_err_nm"] - nr_stats["loqo_mean_err_nm"]) / max(rig["loqo_mean_err_nm"], 1e-6)
     common_qs = sorted(set(nr_q.keys()) & set(rig_q.keys()))
     q_improved = sum(1 for q in common_qs if nr_q[q] > rig_q[q] + 0.005)
+    opt_accept = bool((zncc_gain >= min_zncc_gain) and (err_drop >= min_err_drop_frac) and (q_improved >= 3))
 
-    accept_nr = (zncc_gain >= min_zncc_gain) and (err_drop >= min_err_drop_frac) and (q_improved >= 3)
+    # Nested CV: model chosen on 3 quadrants, scored on the held-out 4th. The accept gate uses these.
+    nested = _nested_summary(_nested_cv(arr, ref, tpl, y0, x0), px_nm, min_zncc_gain, min_err_drop_frac)
+    accept_nr = bool(nested["accepted"])
+    failing_folds = list(nested["failing_folds"])
     selected = best_nr if accept_nr else "rigid"
 
     if accept_nr and len(valid_all) >= 4:
@@ -334,18 +493,25 @@ def fit_and_validate_drift_from_arrays(
         )
 
     sel_stats = model_comp[selected]
+    nest_gain = float(nested["zncc_gain"]) if nested.get("zncc_gain") is not None else float("nan")
+    nest_rig = float(nested["rigid_zncc"]) if nested.get("rigid_zncc") is not None else float("nan")
+    nest_sel = float(nested["selected_zncc"]) if nested.get("selected_zncc") is not None else float("nan")
+    nest_err_drop = float(nested["err_drop_frac"]) if nested.get("err_drop_frac") is not None else float("nan")
+    nest_q = int(nested["quadrants_improved"])
     if accept_nr:
         rate_str = f" (~{drift_rate:.1f} nm/min over {scan_duration_min:.1f} min scan)" if drift_rate else ""
         verdict = (
-            f"ACCEPTED non-rigid '{selected}' drift model via strict LOQO-CV: held-out ZNCC jumps "
-            f"{rig['loqo_zncc']:.4f} -> {sel_stats['loqo_zncc']:.4f} ({zncc_gain:+.4f}, {q_improved}/4 quadrants improved), "
-            f"mean out-of-sample residual drops {rig['loqo_mean_err_nm']:.1f} -> {sel_stats['loqo_mean_err_nm']:.1f} nm "
-            f"({err_drop * 100:.0f}% reduction); peak drift {max_drift_nm:.0f} nm{rate_str}."
+            f"ACCEPTED non-rigid '{selected}' drift model via nested LOQO-CV: out-of-fold ZNCC "
+            f"{nest_rig:.4f} -> {nest_sel:.4f} ({nest_gain:+.4f}, {nest_q}/4 quadrants improved; failing folds {failing_folds or 'none'}), "
+            f"out-of-fold residual drops {nested['rigid_mean_err_nm']:.1f} -> {nested['selected_mean_err_nm']:.1f} nm "
+            f"({nest_err_drop * 100:.0f}% reduction); peak drift {max_drift_nm:.0f} nm{rate_str}."
         )
     else:
         verdict = (
-            f"KEPT RIGID alignment: best non-rigid candidate '{best_nr}' did not pass strict LOQO-CV gate "
-            f"(delta ZNCC={zncc_gain:+.4f}, error drop={err_drop * 100:.1f}%, {q_improved}/4 quadrants improved)."
+            f"KEPT RIGID alignment: nested LOQO-CV gate failed for the non-rigid candidates "
+            f"(out-of-fold delta ZNCC={nest_gain:+.4f}, error drop={nest_err_drop * 100:.1f}%, "
+            f"{nest_q}/4 quadrants improved, failing folds {failing_folds or 'none'}; "
+            f"non-nested best '{best_nr}' delta ZNCC={zncc_gain:+.4f})."
         )
 
     return DriftModelResult(
@@ -372,6 +538,16 @@ def fit_and_validate_drift_from_arrays(
         model_comparison=model_comp,
         grid_vectors=grid_vecs,
         verdict=verdict,
+        nested_cv=nested,
+        optimistic={
+            "selected_model": best_nr,
+            "accepted": opt_accept,
+            "selected_loqo_zncc": nr_stats["loqo_zncc"],
+            "selected_loqo_mean_err_nm": nr_stats["loqo_mean_err_nm"],
+            "loqo_zncc_gain": round(zncc_gain, 4),
+            "quadrants_improved": q_improved,
+        },
+        failing_folds=failing_folds,
     )
 
 
@@ -518,6 +694,72 @@ def audit_brass_nonrigid_drift(brass: SampleBundle, aln: AlignmentResult) -> Dri
     )
 
 
+def _se_only_placement(se_grad: np.ndarray, tpl_grad: np.ndarray) -> Dict[str, object]:
+    """BSD-free template placement: ZNCC of AFM/FIRE gradient against the SEM SE gradient.
+
+    Integer top-left placement is the argmax of the full-field match; a quadratic
+    sub-pixel offset is reported for transparency (not applied, since the drift
+    fit uses integer template origins).
+    """
+    res = match_template(se_grad.astype(np.float32), tpl_grad.astype(np.float32), pad_input=False)
+    iy, ix = np.unravel_index(np.argmax(res), res.shape)
+    iy, ix = int(iy), int(ix)
+
+    def _sub(m: float, c: float, p: float) -> float:
+        d = m - 2.0 * c + p
+        return float(np.clip(0.5 * (m - p) / d, -0.5, 0.5)) if abs(d) > 1e-12 else 0.0
+
+    dy_sub = _sub(res[iy - 1, ix], res[iy, ix], res[iy + 1, ix]) if 0 < iy < res.shape[0] - 1 else 0.0
+    dx_sub = _sub(res[iy, ix - 1], res[iy, ix], res[iy, ix + 1]) if 0 < ix < res.shape[1] - 1 else 0.0
+    return {
+        "y0": iy,
+        "x0": ix,
+        "zncc": _fin(res[iy, ix]),
+        "dy_subpx": _fin(dy_sub, 3),
+        "dx_subpx": _fin(dx_sub, 3),
+        "method": "full-field match_template ZNCC: SE gradient vs AFM/FIRE gradient (no BSD channel)",
+    }
+
+
+def _fmt(v: object) -> str:
+    return "n/a" if v is None else f"{float(v):.4f}"
+
+
+def _sem_check_report(res: DriftModelResult, y0: int, x0: int, placement: str, ref_key: str) -> Dict[str, object]:
+    nested = res.nested_cv
+    opt = res.optimistic
+    failing = list(res.failing_folds)
+    acc = bool(res.non_rigid_accepted)
+    note = (
+        f"SEM-SE check ({placement} placement): nested out-of-fold ZNCC {_fmt(nested.get('rigid_zncc'))} -> "
+        f"{_fmt(nested.get('selected_zncc'))} ({_fmt(nested.get('zncc_gain'))} gain), "
+        f"{nested.get('quadrants_improved', 0)}/4 quadrants improved, failing folds {failing or 'none'}; "
+        f"{'ACCEPTED' if acc else 'REJECTED'} by nested gate. Non-nested best '{opt.get('selected_model')}' "
+        f"ZNCC {_fmt(opt.get('selected_loqo_zncc'))}."
+    )
+    return {
+        "reference_channel": ref_key,
+        "placement": placement,
+        "placed_y0_px": y0,
+        "placed_x0_px": x0,
+        "rigid_loqo_zncc": _fin(res.rigid_loqo_zncc),
+        "selected_model": opt.get("selected_model"),
+        "selected_loqo_zncc": _fin(opt.get("selected_loqo_zncc", float("nan"))),
+        "selected_model_after_gate": res.selected_model,
+        "nested_rigid_zncc": nested.get("rigid_zncc"),
+        "nested_selected_zncc": nested.get("selected_zncc"),
+        "nested_zncc_gain": nested.get("zncc_gain"),
+        "nested_err_drop_frac": nested.get("err_drop_frac"),
+        "nested_selection_counts": nested.get("selection_counts"),
+        "quadrants_improved": nested.get("quadrants_improved", 0),
+        "per_fold": nested.get("folds", []),
+        "failing_folds": failing,
+        "accepted": acc,
+        "optimistic_accepted": opt.get("accepted"),
+        "note": note,
+    }
+
+
 def run_nonrigid_drift_audit(
     samples: Dict[str, SampleBundle],
     alignments: Dict[str, AlignmentResult],
@@ -553,34 +795,54 @@ def run_nonrigid_drift_audit(
             channel_used=tpl_key,
             scan_duration_min=dur_min,
         )
-        # Independent non-circular check: evaluate drift using SEM SE gradient (ZERO BSD involvement!)
+        # SEM SE gradient reference: BSD is not used for scoring here.
         se_key = "sem_se_7p5kV" if sid == "polymer_fine" else "sem_se"
         se_arr = poly.get(se_key).array
         se_grad = np.hypot(*np.gradient(nd.gaussian_filter(np.nan_to_num(se_arr.astype(np.float32)), 2.5)))
-        tpl_grad = np.hypot(*np.gradient(nd.gaussian_filter(nd.zoom(poly.get(tpl_key).array, (nh / 500.0, nw / 500.0), order=1), 2.5)))
-        sem_check = fit_and_validate_drift_from_arrays(
+        tpl_arr = nd.zoom(poly.get(tpl_key).array, (nh / 500.0, nw / 500.0), order=1)
+        tpl_grad = np.hypot(*np.gradient(nd.gaussian_filter(tpl_arr, 2.5)))
+        mc_y0, mc_x0 = int(aln.placed_y0_px), int(aln.placed_x0_px)
+        # (a) placement from the multi-channel vote (includes BSD channels)
+        sem_mc = fit_and_validate_drift_from_arrays(
             ref=se_grad,
             tpl=tpl_grad,
-            y0=int(aln.placed_y0_px),
-            x0=int(aln.placed_x0_px),
+            y0=mc_y0,
+            x0=mc_x0,
             pixel_size_um=aln.pixel_size_um,
             sample_id=sid,
-            channel_used=f"{se_key}_gradient_independent",
+            channel_used=f"{se_key}_gradient_multichannel_placement",
             scan_duration_min=dur_min,
         )
+        # (b) placement from SE gradient alone (fully BSD-free)
+        se_pl = _se_only_placement(se_grad, tpl_grad)
+        sem_se = fit_and_validate_drift_from_arrays(
+            ref=se_grad,
+            tpl=tpl_grad,
+            y0=int(se_pl["y0"]),
+            x0=int(se_pl["x0"]),
+            pixel_size_um=aln.pixel_size_um,
+            sample_id=sid,
+            channel_used=f"{se_key}_gradient_se_only_placement",
+            scan_duration_min=dur_min,
+        )
+        mc_report = _sem_check_report(sem_mc, mc_y0, mc_x0, "multichannel_vote", se_key)
+        se_report = _sem_check_report(sem_se, int(se_pl["y0"]), int(se_pl["x0"]), "se_only_gradient_fft", se_key)
         res_bsd.independent_sem_check = {
+            # Legacy keys (multichannel placement); accepted now means nested-gate accepted.
             "reference_channel": se_key,
-            "rigid_loqo_zncc": sem_check.rigid_loqo_zncc,
-            "best_nonrigid_model": sem_check.selected_model,
-            "selected_loqo_zncc": sem_check.selected_loqo_zncc,
-            "quadrants_improved": sem_check.quadrants_improved,
-            "confirmed_independently_on_sem": bool(sem_check.non_rigid_accepted),
-            "note": (
-                f"SEM-SE-referenced LOQO-CV check ({sem_check.selected_model}, {sem_check.quadrants_improved}/4 quadrants improved; "
-                "initial placement from multi-channel alignment; model selection shares the 4 LOQO folds)."
-                if sem_check.non_rigid_accepted
-                else "Low SEM SE contrast on this field does not confirm non-rigid gain; BSD-referenced warp is reported with explicit circularity caveat."
-            ),
+            "rigid_loqo_zncc": mc_report["rigid_loqo_zncc"],
+            "best_nonrigid_model": mc_report["selected_model"],
+            "selected_loqo_zncc": mc_report["selected_loqo_zncc"],
+            "quadrants_improved": mc_report["quadrants_improved"],
+            "confirmed_independently_on_sem": mc_report["accepted"],
+            "note": mc_report["note"],
+            "sem_check_multichannel_placement": mc_report,
+            "sem_check_se_only_placement": se_report,
+            "se_only_placement": {
+                **{k: v for k, v in se_pl.items()},
+                "dy_vs_multichannel_px": int(se_pl["y0"]) - mc_y0,
+                "dx_vs_multichannel_px": int(se_pl["x0"]) - mc_x0,
+            },
         }
         results[sid] = res_bsd
 

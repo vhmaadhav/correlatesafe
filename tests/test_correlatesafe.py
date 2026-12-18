@@ -85,9 +85,23 @@ def test_real_nonrigid_loqo_cv_drift_polymer_accepted_and_brass_kept_rigid(pipel
     assert pf.selected_loqo_zncc > 0.84
     assert pf.loqo_zncc_gain > 0.20
     assert pf.selected_loqo_mean_err_nm < 90.0
-    assert pf.independent_sem_check is not None
-    assert pf.independent_sem_check["confirmed_independently_on_sem"] is True
+    # Fine: BSD-referenced drift is accepted under nested LOQO-CV. The SEM-referenced check is NOT
+    # independently confirmed under nested CV, so assert the nested per-fold numbers, not an accept.
+    assert pf.nested_cv, "Fine drift must expose nested LOQO-CV results"
+    assert pf.nested_cv["selected_zncc"] > pf.nested_cv["rigid_zncc"]
+    assert len(pf.failing_folds) <= 4
+    sem_f = pf.independent_sem_check
+    assert sem_f is not None
+    for placement in ("sem_check_multichannel_placement", "sem_check_se_only_placement"):
+        chk = sem_f[placement]
+        if chk["accepted"]:
+            assert chk["failing_folds"] == []
+        assert isinstance(chk["failing_folds"], list)
+        assert len(chk["per_fold"]) == 4
+        assert chk["nested_selected_zncc"] is not None and chk["nested_rigid_zncc"] is not None
+    assert sem_f["confirmed_independently_on_sem"] == sem_f["sem_check_multichannel_placement"]["accepted"]
 
+    # Broad: SEM-referenced check is confirmed under nested CV.
     assert pb.non_rigid_accepted is True
     assert pb.selected_model == "slow_scan_y_quad"
     assert pb.selected_loqo_zncc > 0.62
@@ -106,6 +120,9 @@ def test_real_eds_spectral_audit_catches_polymer_z13_al_bug_and_exports_click_gr
     zn_la = next(l for l in rep_b.lines if l.line_id == "Zn_La")
     assert zn_la.status == "CONFIRMED_OVERLAPPED"
     assert rep_p.confirmed_elements() == ["Si"]
+    # TRACE lines (e.g. brass ~4 sigma Mg/Fe) must never be reported as confirmed elements.
+    assert set(rep_b.confirmed_elements()).isdisjoint(rep_b.trace_elements())
+    assert set(rep_p.confirmed_elements()).isdisjoint(rep_p.trace_elements())
     z13 = next(a for a in rep_p.export_audits if a.channel_name == "eds_element_map_Z13_Al")
     assert z13.verdict == "EXPORT_LABEL_MISMATCH"
     assert z13.best_matching_element == "Si"

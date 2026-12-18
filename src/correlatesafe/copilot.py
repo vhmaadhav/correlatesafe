@@ -51,7 +51,13 @@ class CopilotTurn:
         }
 
 
-def _infer_sample_id(query: str, default_sample: str = "brass") -> str:
+def _has_word(low: str, words: Tuple[str, ...]) -> bool:
+    """Whole-word match, so short tokens like "tin" do not fire inside other words."""
+    return any(re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", low) for w in words)
+
+
+def _infer_sample_id(query: str, default_sample: str = "*") -> str:
+    """Return the specimen named by the query, or `default_sample` ("*" = unknown) when no keyword matches."""
     low = normalize_claim_text(query)
     if any(k in low for k in ("polymer broad", "polymer_broad", "broad area", "broad polymer", "34 um")):
         return "polymer_broad"
@@ -62,15 +68,15 @@ def _infer_sample_id(query: str, default_sample: str = "brass") -> str:
             "stiffness", "adhesion", "z13_al", "al-rich", "al rich", "al2o3", "1.49 kev",
             "xenon", "7.5 kv", "7.5kv", "young", "modulus", "gpa", "gigapascal", "kn/mm",
         )
-    ):
+    ) or _has_word(low, ("alumina", "sapphire", "element 13")):
         return "polymer_fine"
     if any(
         k in low
         for k in (
             "wire", "nb3sn", "a15", "filament", "tantalum", "ta barrier", "afm60",
-            "700 um", "wire11", "wire10", "superconduct", "jc", "j_c",
+            "700 um", "wire11", "wire10", "superconduct", "jc", "j_c", "60-micron", "60 micron",
         )
-    ):
+    ) or _has_word(low, ("niobium", "tin", "nb3sn", "micron")):
         return "wire"
     if any(k in low for k in ("brass", "cu-rich", "cu rich", "zn-rich", "zn rich", "alpha", "beta", "scratch", "copper", "zinc")):
         return "brass"
@@ -110,13 +116,17 @@ class CorrelateSafeCopilot:
         return out
 
     def ask(self, query: str, sample_id: Optional[str] = None) -> CopilotTurn:
-        sid = sample_id or _infer_sample_id(query, default_sample=self.active_sample)
-        self.active_sample = sid
+        guess = sample_id or _infer_sample_id(query, default_sample="*")
+        if guess != "*":
+            self.active_sample = guess
+        # Tools need a concrete specimen: an unknown query keeps the previous one (or brass).
+        # The verdict below uses the union of all rules when the specimen is unknown.
+        sid = guess if guess != "*" else (self.active_sample or "brass")
         low = query.lower()
         trace: List[Dict[str, Any]] = []
 
         # 1. Always run deterministic claim verifier first
-        chk = self._invoke(trace, "verify_scientific_claim", {"sample_id": sid, "claim": query})
+        chk = self._invoke(trace, "verify_scientific_claim", {"sample_id": guess if guess != "*" else "any", "claim": query})
         verdict = str(chk["verdict"])
         violations = list(chk["violations"])
 

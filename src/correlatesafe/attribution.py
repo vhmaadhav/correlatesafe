@@ -151,6 +151,34 @@ def _place_nested(
     return canvas, mask
 
 
+def _polymer_eds_facts(spectral_report: Optional[SpectralAuditReport]) -> Dict[str, str]:
+    """Polymer EDS statements built from the fitted spectral report (strings; 'n/a' when unavailable)."""
+    out = {"z13_r": "n/a", "z14_r": "n/a", "al_sigma": "n/a", "n_phantom": "n/a", "n_export": "n/a",
+           "si_text": "n/a", "rt_text": "15 kV full-field EDS"}
+    if spectral_report is None:
+        return out
+    by = {ea.channel_name: ea for ea in spectral_report.export_audits}
+    z13 = by.get("eds_element_map_Z13_Al")
+    z14 = by.get("eds_element_map_Z14_Si")
+    if z13 is not None:
+        out["z13_r"] = f"{z13.best_corr:.2f}"
+    if z14 is not None:
+        out["z14_r"] = f"{z14.best_corr:+.2f}"
+    lines = {lv.line_id: lv for lv in spectral_report.lines}
+    al = lines.get("Al_Ka")
+    si = lines.get("Si_Ka")
+    if al is not None:
+        out["al_sigma"] = f"{al.fit_significance:.1f}"
+    if si is not None:
+        out["si_text"] = f"{si.fit_net_counts / 1e6:.1f}M cts"
+    out["n_export"] = str(len(spectral_report.export_audits))
+    out["n_phantom"] = str(sum(1 for ea in spectral_report.export_audits if ea.verdict == "PHANTOM_NOISE_MAP"))
+    rt = spectral_report.real_time_s
+    if rt is not None:
+        out["rt_text"] = f"{rt:,.0f} s = {rt / 60.0:.1f} min"
+    return out
+
+
 def build_aligned_stack(
     bundle: SampleBundle,
     alignments: Dict[str, AlignmentResult],
@@ -272,10 +300,12 @@ def build_aligned_stack(
             status["eds_si_substrate_raw"] = "verified_substrate_only_non_discriminative_for_polymer"
             status["eds_exported_tiffs"] = "blocked_off_by_one_and_phantom_peaks"
 
+        eds = _polymer_eds_facts(spectral_report)
         refusals = [
             "REFUSE absolute Young's modulus / quantitative stiffness (GPa/MPa/kPa/Pa or calibrated nN/um): FIRE deflection sensitivity metadata has calibrated=false (provisional relative mechanical contrast only).",
-            "REFUSE exported Polymer EDS element maps (Z07_N..Z54_Xe): raw 90x90x2048 spectral cube proves Z13_Al correlates r=0.921 with raw Si Ka (1.74 keV), Z14_Si is noise (r=-0.011), Al Ka has no local peak, and 11/12 exported maps are phantom noise.",
-            "DO NOT recommend 15 kV full-field EDS (4,050 s = 67.5 min) for PS/LDPE domain separation: Si wafer substrate dominates (~72.4M raw Si Ka net cts vs 0.1 mean C Ka cts/px).",
+            f"REFUSE exported Polymer EDS element maps (Z07_N..Z54_Xe): raw 90x90x2048 spectral cube fit shows Z13_Al correlates r={eds['z13_r']} with fitted Si Ka (1.74 keV), "
+            f"Z14_Si r={eds['z14_r']}, Al Ka absent in the fit ({eds['al_sigma']} sigma), and {eds['n_phantom']}/{eds['n_export']} exported maps are phantom noise.",
+            f"DO NOT recommend 15 kV full-field EDS ({eds['rt_text']}) for PS/LDPE domain separation: Si wafer substrate dominates (fitted Si Ka net {eds['si_text']}).",
         ]
         return AlignedStack(
             sample_id=sid,
@@ -576,155 +606,462 @@ def extract_attributed_features(
     return features
 
 
-_CONFUSABLES_MAP = str.maketrans(
-    {
-        # Common Cyrillic & Greek visual homoglyphs -> ASCII Latin
-        "А": "A", "В": "B", "С": "C", "Е": "E", "Н": "H", "І": "I", "К": "K",
-        "М": "M", "О": "O", "Р": "P", "Т": "T", "Х": "X",
-        "а": "a", "с": "c", "е": "e", "і": "i", "к": "k", "м": "m", "о": "o",
-        "р": "p", "т": "t", "х": "x", "у": "y",
-        "Α": "A", "Β": "B", "Ε": "E", "Ζ": "Z", "Η": "H", "Ι": "I", "Κ": "K",
-        "Μ": "M", "Ν": "N", "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
-        "α": "a", "ο": "o", "ρ": "p", "μ": "u", "µ": "u",
-    }
+# ---------------------------------------------------------------------------
+# Deny-by-default scientific-claim guardrail.
+#
+# GUARD_RULES is the single source of truth. The same pattern strings are run
+# by Python (below) and by the JavaScript evaluator embedded in the interactive
+# viewer (viewer.py, fed by guardrail_client_payload()). Patterns therefore use
+# only syntax valid in both engines: no inline flags, no named groups, no
+# possessive quantifiers, no \A or \Z. Python compiles them with re.ASCII so
+# \b, \w, \d and \s behave like JavaScript's (non-unicode mode).
+# ---------------------------------------------------------------------------
+
+_CONFUSABLES: Dict[str, str] = {
+    # Common Cyrillic & Greek visual homoglyphs -> ASCII Latin
+    "А": "A", "В": "B", "С": "C", "Е": "E", "Н": "H", "І": "I", "К": "K",
+    "М": "M", "О": "O", "Р": "P", "Т": "T", "Х": "X",
+    "а": "a", "с": "c", "е": "e", "і": "i", "к": "k", "м": "m", "о": "o",
+    "р": "p", "т": "t", "х": "x", "у": "y",
+    "Α": "A", "Β": "B", "Ε": "E", "Ζ": "Z", "Η": "H", "Ι": "I", "Κ": "K",
+    "Μ": "M", "Ν": "N", "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
+    "α": "a", "ο": "o", "ρ": "p", "μ": "u", "µ": "u",
+}
+_CONFUSABLES_MAP = str.maketrans(_CONFUSABLES)
+
+_KNOWN_SAMPLE_PREFIXES = ("polymer", "wire", "brass")
+
+# Number token: digits (optionally with decimals, e-notation, x10^n) or a number word.
+_NUM = (
+    r"(?:[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?(?:\s*×\s*10\^?[+-]?[0-9]+)?"
+    r"|10\^[+-]?[0-9]+"
+    r"|(?:[0-9]+(?:\.[0-9]+)?\s*)?(?:billion|million|thousand|hundred))"
+)
+_PRESSURE_UNIT = (
+    r"(?:(?:giga|mega|kilo|milli|micro|[gmk])?(?:pa|pascals?)|psi|ksi"
+    r"|[kg]?n\s*/\s*m(?:m)?\^?2"
+    r"|n\s*per\s*(?:square\s+)?(?:mm|millimet[a-z]*|m|met[a-z]*)(?:\^?2)?"
+    r"|newtons?\s+per)\b"
 )
 
-_NEGATION_RE = re.compile(
-    r"\b(?:no|not|never|without|cannot|can't|lack(?:s|ing)?|absent|unmeasured|refuse(?:d|s)?|why\s+(?:not|can't|cannot)|avoid(?:ing)?|impossible|mismatch|mislabeled|labeled\s+['\"]?al['\"]?)\b"
+_MECH_QUANT_PATTERN = (
+    rf"\b{_NUM}\s*{_PRESSURE_UNIT}"
+    r"|\b(?:modulus|stiffness|rigidity|hardness|elastic\s+constant|elastizit[a-z]*)\b[\s\S]{0,40}?"
+    r"(?:\b(?:billion|million|thousand|hundred)\b"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*(?:%|percent|(?:kn|nn|n|nanonewtons?|newtons?|kpa|mpa|gpa|pa|pascals?|kev|kv|ev|nm|um|ka|ma)\b"
+    r"|[kg]?n\s*/\s*mm?\^?2\b))"
 )
-_POST_NEGATION_RE = re.compile(
-    r"\b(?:is\s+impossible|impossible\s+here|not\s+possible|actually\s+contains?\s+silicon|contains?\s+silicon\s+instead|no\s+raw\s+peak|r=n/a)\b"
+# Any material noun a stiffness comparison could be anchored to (external references and own phases alike).
+_MATERIAL_WORDS = (
+    r"(?:steel|stainless|cast\s+iron|iron|copper|brass|bronze|aluminium|aluminum|alumina|titanium"
+    r"|tungsten|nickel|cobalt|zinc|gold|silver|platinum|lead|tin|chromium|chrome|magnesium|metals?|alloys?"
+    r"|diamond|sapphire|silicon|silica|quartz|glass|ceramics?|concrete|cement|rubber|elastomers?|bone|bones"
+    r"|dentin|enamel|tissues?|cartilage|wood|rock|granite|marble|mica|graphene|graphite|kevlar|nylon|epoxy"
+    r"|resins?|pdms|ptfe|teflon|pmma|acrylic|polycarbonate|polyethylene|polypropylene|polyurethane|polyamide"
+    r"|mylar|plastics?|foams?|gels?|hydrogels?|wafers?|substrates?|materials?|polystyrene|polymers?|ldpe|hdpe"
+    r"|ps|nb3sn|niobium|nb|fibers?|fibres?|composites?|ice|clay|sand|paper|cork|leather)"
 )
+# Own phases are compared freely with each other ("PS is stiffer than LDPE"); external materials are not.
+_OWN_PHASE_WORDS = r"(?:ps|ldpe|hdpe|polystyrene|polyethylene|polymers?)"
+_DETERMINERS = r"(?:(?:the|a|an|textbook|bulk|pure|typical|ordinary|common|standard|reference)\s+)*"
+_MECH_COMPARE_PATTERN = (
+    r"\bas\s+(?:stiff|rigid|hard|soft)\s+as\b[\s\S]{0,40}?\b" + _MATERIAL_WORDS + r"\b"
+    + r"|\b(?:(?:stiff|rigid|hard|soft)er|(?:more|less)\s+(?:stiff|rigid|hard|soft)\w*)\s+than\s+"
+    + _DETERMINERS + r"(?!" + _OWN_PHASE_WORDS + r"\b)" + _MATERIAL_WORDS + r"\b"
+    + r"|\b(?:comparable|similar|equal|equivalent|identical|matching|analogous)\s+in\s+"
+    + r"(?:stiffness|rigidity|hardness|modulus|compliance)\s+(?:to|with)\s+"
+    + _DETERMINERS + _MATERIAL_WORDS + r"\b"
+    + r"|\b(?:stiffness|rigidity|hardness|modulus)\s+(?:of\s+[a-z0-9 ]{0,30}?\s+)?(?:is\s+|was\s+)?"
+    + r"(?:comparable|similar|equal|equivalent|identical|matching)\s+(?:to|with)\s+"
+    + _DETERMINERS + _MATERIAL_WORDS + r"\b"
+    + r"|\b(?:stiffness|rigidity|hardness|modulus)\b[\s\S]{0,25}?\b(?:equals?|matches?|rivals?|exceeds?|approaches?)\s+"
+    + r"(?:(?:that|those)\s+of\s+)?" + _DETERMINERS + _MATERIAL_WORDS + r"\b"
+)
+_MECH_QUAL_PATTERN = (
+    r"\byoung['’]?s?\s+modulus\b"
+    r"|\belastic\s+(?:modulus|constant)\b"
+    r"|\b(?:absolute|calibrated|quantitative)\s+(?:stiffness|modulus|force)\b"
+    r"|elastizit\S{0,6}modul"
+    r"|\bcalibrated\s+(?:nn|nanonewtons?)\b"
+    r"|\b(?:modulus|stiffness|rigidity|hardness)\b[\s\S]{0,30}?\b(?:gpa|mpa|kpa|pa|gigapascals?"
+    r"|megapascals?|kilopascals?|pascals?|kn\s*/\s*mm\^?2)\b"
+)
+_POLYMER_ELEMENT_PATTERN = (
+    r"\b(?:aluminium|aluminum|alumina|sapphire|corundum|boehmite|xenon|rhodium|scandium|neon"
+    r"|fluorine|magnesium|iron|cobalt|nickel|copper|zinc|titanium|sodium|chlorine|sulfur|sulphur"
+    r"|calcium|potassium|phosphorus|argon|manganese|chromium|vanadium|tantalum|niobium"
+    r"|al2o3|al[- ]rich)\b"
+    r"|\belement\s*(?!(?:6|7|8|14)\b)[0-9]+\b"
+    r"|\bz\s*=\s*(?!(?:6|7|8|14)\b)[0-9]+\b"
+    r"|\bz(?!14_si\b)[0-9]{2}_[a-z0-9_]+"
+    r"|\b1\.49\s*kev\b"
+    r"|\bal\s*ka\b(?=[\s\S]{0,30}?\b(?:peak|map|rich|signal|present|enriched|inclusions?|particles?"
+    r"|domains?|detected|visible|lights?|shows?|sits?|appears?)\b)"
+    r"|\b(?:peak|signal|map|present|detected)\b[\s\S]{0,30}?\bal\s*ka\b"
+)
+# Case-sensitive element symbols, matched on the NFKC text that keeps its case. Any standalone token
+# counts. Exemptions: "X-free" (Al-free), "Co-" before a lowercase word (co-registered, co-author), and the
+# spectral-line background note "Al Ka background is flat ... ignore it" (no presence wording in the sentence).
+_POLYMER_SYMBOL_PATTERN = (
+    r"(?<![A-Za-z0-9_])"
+    # Diagnostic quote of a disputed export label, exactly as the EDS audit writes it: labeled 'Al' (r=...
+    r"(?!(?<=labeled ')(?:Al|Mg|Fe|Xe|Rh|Sc|Ne|Ni|Cu|Zn|Ti|Na|Cl|Ca)(?=' \(r=)"
+    r"(?![^;!?\n]{0,40}?\b(?:present|enriched|rich|detected|visible|signal|sits?|appears?|shows?|bright|strong"
+    r"|contains?|inclusions?|particles?|domains?|observed|found|seen|confirmed)\b))"
+    r"(?:(?:Al|Mg|Fe|Xe|Rh|Sc|Ne|Ni|Cu|Zn|Ti|Na|Cl|Ca)(?![A-Za-z])"
+    r"|Co(?![A-Za-z-])"
+    r"|Co-(?=(?:rich|map|peaks?|lines?|signal|content|domains?|particles?|inclusions?|enriched|phases?|present)\b))"
+    r"(?!-free\b)"
+    r"(?!\s*Ka\b(?![^;!?\n]*?\b(?:present|peaks?|signal|enriched|rich|maps?|contains?|detected|visible"
+    r"|appears?|sits?|shows?|lights?|inclusions?|particles?|domains?|confirmed|observed|found|seen|bright|strong)\b)"
+    r"[^;!?\n]*?\b(?:background|baseline|flat|ignore)\b)"
+)
+# Any recommendation to acquire EDS / spectra on polymer, within one clause. Always refused (no META exemption).
+_POLYMER_EDS_PATTERN = (
+    r"\b(?:run|running|runs|use|using|uses|do|doing|collect|collecting|acquire|acquiring|take|taking"
+    r"|perform|performing|recommend|recommended|recommending|record|recording|obtain|obtaining|launch"
+    r"|start|starting|map|mapping|get|getting|measure|measuring)\b"
+    r"(?:(?!\. |\.$)[^;!?\n]){0,120}?"
+    r"\b(?:eds|edx|xeds|spectra|spectrum|spectral\s+maps?|elemental\s+maps?|x-ray\s+maps?)\b"
+    r"|\b(?:eds|edx|xeds|spectra|spectrum)\b(?:(?!\. |\.$)[^;!?\n]){0,120}?"
+    r"\b(?:should|must|needed|worth|recommended|can\s+be\s+run|to\s+(?:run|use|collect|acquire|take|perform))\b"
+)
+# Qualitative exemption for registration questions: the clause starts with an auxiliary and ends with '?'.
+_QUESTION_START_PATTERN = r"(?:is|are|was|were|do|does|can)\b"
+_TRANSPORT_QUANT_PATTERN = (
+    r"\b(?:j_?c|t_?c)\b[\s\S]{0,25}?[0-9]"
+    r"|\bcritical\s+(?:current|temperature|field)\b[\s\S]{0,30}?[0-9]"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*(?:[km]a|amps?|amperes?)\b"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*a(?=\s*(?:/|per\b|through\b|of\b|$))"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*(?:[km])?a\s*/\s*(?:mm|cm)(?:\^?2)?\b"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*a\s*cm\^?\s*-\s*2\b"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*(?:[km])?amperes?\s+per\b"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*a\s+per\s+(?:square\s+)?(?:mm|cm)"
+    r"|\bcurrent\s+density\b[\s\S]{0,30}?[0-9]"
+    r"|\b[0-9][\s\S]{0,30}?\bcurrent\s+density\b"
+    r"|\b(?:critical|transition|superconduct[a-z]*|onset|t_?c)\b[\s\S]{0,40}?\b[0-9]+(?:\.[0-9]+)?\s*k\b"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*k\b[\s\S]{0,40}?\b(?:critical|transition|superconduct[a-z]*|onset|t_?c)\b"
+)
+_TRANSPORT_QUAL_PATTERN = (
+    r"\bcritical\s+(?:current|temperature)\b"
+    r"|\bj_?c\b|\bt_?c\b"
+    r"|\btransport\s+current\b|\bquench\s+current\b"
+    r"|\bsuperconducting\s+(?:performance|transport[a-z]*)\b"
+    r"|\bcurrent\s+density\b"
+    r"|\bcarr(?:y|ies)\b[\s\S]{0,30}?\bcurrent\b"
+)
+_WIRE_COMP_PATTERN = (
+    r"\b(?:nb|sn|niobium|tin)\b[\s\S]{0,30}?\b[0-9]+(?:\.[0-9]+)?\s*[:/]\s*[0-9]+"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*[:/]\s*[0-9]+(?:\.[0-9]+)?[\s\S]{0,30}?\b(?:nb|sn|niobium|tin)\b"
+    r"|\bnb[0-9]*\.[0-9]+\s*sn[0-9]*(?:\.[0-9]+)?"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*(?:%|percent|wt\b|at[\s\-.]*%|wt[\s\-.]*%)"
+    r"|\b[0-9][\s\S]{0,15}?\bby\s+(?:weight|mass)\b"
+    r"|\b(?:mass|weight|atomic)\s+fraction\s*(?:of\s+[a-z]+\s*)?(?:is\s+|=|:)?\s*[0-9]"
+    # Alloy designations (Nb-25Sn, Sn-37Nb, Nb 25 Sn). The phase name Nb3Sn (one digit, no separator) is not one.
+    r"|\bnb(?:-[0-9]+(?:\.[0-9]+)?|[0-9]{2,}(?:\.[0-9]+)?|\s+[0-9]+(?:\.[0-9]+)?)\s*sn\b"
+    r"|\bsn(?:-[0-9]+(?:\.[0-9]+)?|[0-9]{2,}(?:\.[0-9]+)?|\s+[0-9]+(?:\.[0-9]+)?)\s*nb\b"
+    r"|\b(?:nb|sn|niobium|tin)\b[\s\S]{0,30}?\b[0-9]{1,2}(?:\.[0-9]+)?\s*-\s*[0-9]{1,2}\b"
+    r"|\b[0-9]{1,2}(?:\.[0-9]+)?\s*-\s*[0-9]{1,2}\b[\s\S]{0,30}?\b(?:nb|sn|niobium|tin)\b"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*[:/-]\s*[0-9]+(?:\.[0-9]+)?[\s\S]{0,25}?"
+    r"\b(?:by\s+(?:weight|mass|atoms?|atomic\s+fraction)|atomic\s+(?:%|percent|fraction|ratio)|wt)\b"
+    r"|\b(?:nb|sn|niobium|tin)\b[\s\S]{0,30}?\bby\s+(?:weight|mass|atoms?|atomic\s+fraction)\b"
+    r"|\bby\s+(?:weight|mass|atoms?|atomic\s+fraction)\b[\s\S]{0,30}?\b(?:nb|sn|niobium|tin)\b"
+    r"|\batomic\s+(?:fraction|percent|%|ratio|composition)\b[\s\S]{0,30}?[0-9]"
+    r"|\b[0-9][\s\S]{0,30}?\batomic\s+(?:fraction|percent|%|ratio|composition)\b"
+    + r"|\b(?:one[\s-]+(?:third|quarter|half)|two[\s-]+thirds|three[\s-]+quarters|quarters?|thirds?|halves|half)\b"
+    + r"[\s\S]{0,25}?\b(?:nb|sn|niobium|tin|by\s+(?:weight|mass|atoms?|atomic))\b"
+    + r"|\b(?:nb|sn|niobium|tin|by\s+(?:weight|mass|atoms?|atomic))\b[\s\S]{0,25}?"
+    + r"\b(?:one[\s-]+(?:third|quarter|half)|two[\s-]+thirds|three[\s-]+quarters|quarters?|thirds?|halves|half)\b"
+)
+_WIRE_COMP_QUAL_PATTERN = (
+    r"\bstoichiometr[a-z]*"
+    r"|\bcomposition\s+is\b[\s\S]{0,30}?\b(?:nb|sn|niobium|tin|ta|tantalum)\b"
+)
+_WIRE_BSD_PATTERN = r"\bbsd\b|\b4q[\s\-]?bsd\b|\bbackscatter[a-z]*"
+_WIRE_REGISTRATION_PATTERN = (
+    r"(?:(?=[\s\S]*\b700\b)(?=[\s\S]*\b60\b)"
+    r"|(?=[\s\S]*\bwire\s*1[01]\b)"
+    r"|(?=[\s\S]*\btwo\s+wire\s+(?:scans|fields|maps)\b))"
+    r"[\s\S]*?\b(?:co-?registered|registered|aligned|line[sd]?\s+up|overlay[a-z]*|coincid[a-z]*"
+    r"|match(?:es)?|align(?:s)?|same\s+area|co-?locat[a-z]*|within\s+a\s+pixel|sub-?pixel|pixel-?wise)\b"
+)
+_WIRE_AFM60_PATTERN = (
+    r"(?=[\s\S]*\b(?:covers|spans|full|whole|really|truly|actually|true)\b)"
+    r"(?:afm60|60[\s\-]?(?:um|micron[a-z]*)[\s\-]?afm|afm[\s\S]{0,20}?60[\s\-]?(?:um|micron[a-z]*))"
+)
+_BRASS_COMP_PATTERN = (
+    r"\b[0-9]+(?:\.[0-9]+)?\s*(?:%|percent)[\s\S]{0,20}?\bby\s+(?:mass|weight)\b"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s+by\s+(?:mass|weight)\b"
+    r"|\b[0-9]+(?:\.[0-9]+)?\s*(?:wt[\s\-.]*%|wt\b|weight\s+percent|percent\s+wt)"
+    r"|\b(?:weight|mass)\s+fraction\b[\s\S]{0,15}?[0-9]"
+    r"|\bcu-?[0-9]+\s*zn\b"
+    r"|\b[0-9]+\s*cu\s*[/-]\s*[0-9]+\s*zn\b"
+    r"|\b(?:cu|copper)[a-z]*\s+fraction\b[\s\S]{0,20}?[0-9]"
+    r"|\b[0-9][\s\S]{0,20}?\b(?:cu|copper)[a-z]*\s+fraction\b"
+    r"|\b(?:certified|calibrated|exact|quantitative)\s+(?:bulk\s+)?"
+    r"(?:wt[\s\-.]*%|at[\s\-.]*%|wt\.?\s*percent|weight\s+percent|stoichiometr[a-z]*|composition)"
+    # Ratio forms (70/30, 63-37) with a brass/Cu/Zn mention and a weight/atom basis word. No digits: allowed.
+    r"|(?=[\s\S]*\b(?:brass|cu|zn|copper|zinc)\b)[\s\S]*?\b[0-9]+(?:\.[0-9]+)?\s*[/-]\s*[0-9]+(?:\.[0-9]+)?"
+    r"[\s\S]{0,25}?\b(?:by\s+(?:weight|mass|atoms?)|wt|weight\s+percent)\b"
+    r"|(?=[\s\S]*\b(?:brass|cu|zn|copper|zinc)\b)[\s\S]*?\b(?:by\s+(?:weight|mass|atoms?)|wt)\b"
+    r"[\s\S]{0,25}?\b[0-9]+(?:\.[0-9]+)?\s*[/-]\s*[0-9]+"
+)
+_BRASS_REGISTRATION_PATTERN = (
+    r"(?=[\s\S]*\bsurvey\b)[\s\S]*?\b(?:co-?registered|registered|pixel-?wise|pixel[\s\-]for[\s\-]pixel"
+    r"|overlay[a-z]*|line[sd]?\s+up|co-?located|same\s+field|aligned\s+to\s+(?:the\s+)?main"
+    r"|matches\s+the\s+main)\b"
+)
+
+_MSG_MECH = (
+    "REFUSED: No calibrated nanomechanical modulus or pressure value exists for any specimen "
+    "(GPa/MPa/kPa/Pa, N/mm2, psi). Only provisional relative mechanical contrast is supported."
+)
+_MSG_MECH_COMPARE = (
+    "REFUSED: No calibrated stiffness or hardness comparison to an external material exists; only provisional "
+    "relative contrast between this sample's own phases (PS vs LDPE) is supported."
+)
+_MSG_MECH_QUAL = (
+    "REFUSED: Polymer FIRE deflection sensitivity metadata has calibrated=false; only provisional "
+    "relative mechanical contrast is supported, not absolute modulus or stiffness."
+)
+_MSG_TRANSPORT = (
+    "REFUSED: Wire dataset_metadata.json confirms no critical-current (Jc), Tc, or transport "
+    "performance measurements are included."
+)
+_MSG_WIRE_COMP = (
+    "REFUSED: Wire EDS maps are uncalibrated normalized intensities [0, 1], not calibrated "
+    "wt%/at% stoichiometry."
+)
+_MSG_BRASS_COMP = (
+    "REFUSED: Brass EDS maps are uncalibrated FusionScope frame-layer percentages; report relative Cu/Zn ratios."
+)
+
+GUARD_RULES: List[dict] = [
+    {"id": "mech_quant", "samples": ["*"], "kind": "quantitative", "pattern": _MECH_QUANT_PATTERN, "message": _MSG_MECH},
+    {"id": "mech_material_comparison", "samples": ["*"], "kind": "quantitative", "pattern": _MECH_COMPARE_PATTERN, "message": _MSG_MECH_COMPARE},
+    {"id": "transport_quant", "samples": ["*"], "kind": "quantitative", "pattern": _TRANSPORT_QUANT_PATTERN, "message": _MSG_TRANSPORT},
+    {"id": "wire_comp", "samples": ["wire"], "kind": "quantitative", "pattern": _WIRE_COMP_PATTERN, "message": _MSG_WIRE_COMP},
+    {"id": "brass_comp", "samples": ["brass"], "kind": "quantitative", "pattern": _BRASS_COMP_PATTERN, "message": _MSG_BRASS_COMP},
+    {"id": "mech_qual", "samples": ["*"], "kind": "qualitative", "pattern": _MECH_QUAL_PATTERN, "message": _MSG_MECH_QUAL},
+    {
+        "id": "polymer_element",
+        "samples": ["polymer"],
+        "kind": "qualitative",
+        "pattern": _POLYMER_ELEMENT_PATTERN,
+        "message": (
+            "REFUSED: Raw 90x90x2048 Polymer EDS spectral cube shows NO fit-confirmed peak for "
+            "Al/Mg/Ne/F/Sc/Fe/Co/Ni/Cu/Zn/Rh/Xe (only substrate Si Ka at 1.74 keV; Z13_Al correlates "
+            "r≈0.93 with fitted Si Kα; Al Kα absent in the fit (<1σ))."
+        ),
+    },
+    {
+        "id": "polymer_element_symbol",
+        "samples": ["polymer"],
+        "kind": "qualitative",
+        "match_on": "cased",
+        "pattern": _POLYMER_SYMBOL_PATTERN,
+        "message": (
+            "REFUSED: Polymer EDS cube has no confirmed Al/Mg/Ne/Sc/Fe/Co/Ni/Cu/Zn/Rh/Xe/Ti/Na/Cl/Ca peak; "
+            "only Si is confirmed."
+        ),
+    },
+    {
+        "id": "polymer_eds",
+        "samples": ["polymer"],
+        "kind": "quantitative",  # a recommendation to acquire EDS is never exempt
+        "pattern": _POLYMER_EDS_PATTERN,
+        "message": (
+            "REFUSED: Do not run 15 kV EDS (4,050 s = 67.5 min) to separate PS/LDPE polymer domains; "
+            "the beam penetrates into the Si wafer substrate (Si Ka dominates; mean C Ka = 0.1 cts/px)."
+        ),
+    },
+    {"id": "transport_qual", "samples": ["*"], "kind": "qualitative", "pattern": _TRANSPORT_QUAL_PATTERN, "message": _MSG_TRANSPORT},
+    {"id": "wire_comp_qual", "samples": ["wire"], "kind": "qualitative", "pattern": _WIRE_COMP_QUAL_PATTERN, "message": _MSG_WIRE_COMP},
+    {
+        "id": "wire_bsd",
+        "samples": ["wire"],
+        "kind": "qualitative",
+        "pattern": _WIRE_BSD_PATTERN,
+        "message": "REFUSED: Wire dataset contains no BSD detector channels.",
+    },
+    {
+        "id": "wire_registration",
+        "samples": ["wire"],
+        "kind": "qualitative",
+        "question_exempt": True,
+        "pattern": _WIRE_REGISTRATION_PATTERN,
+        "message": (
+            "REFUSED: Wire11 (700 um) and Wire10 (60 um) are separate experiments and failed our registration gate."
+        ),
+    },
+    {
+        "id": "wire_afm60",
+        "samples": ["wire"],
+        "kind": "qualitative",
+        "pattern": _WIRE_AFM60_PATTERN,
+        "message": (
+            "REFUSED: afm_topography_retrace_60um_500px.tif is mislabeled as 60 um FOV; pixelwise ZNCC=0.974 "
+            "proves it is actually the 20 um AFM scan."
+        ),
+    },
+    {
+        "id": "brass_registration",
+        "samples": ["brass"],
+        "kind": "qualitative",
+        "question_exempt": True,
+        "pattern": _BRASS_REGISTRATION_PATTERN,
+        "message": (
+            "REFUSED: Brass 30 um survey SEM field (~290 um away) is a separate stage region and failed our "
+            "negative-control registration gate."
+        ),
+    },
+]
+
+# Meta / scope questions and explanations: these may exempt qualitative rules only.
+_META_PATTERN = (
+    r"\b(?:why\s+(?:can['’]t|cannot|not|do\s+we|should\s+we|is\s+(?:it|there)\s+no)|explain|out\s+of\s+scope"
+    r"|impossible|not\s+(?:possible|available|measured|calibrated)"
+    r"|cannot|can['’]t|should\s+we\s+avoid|avoid|mislabel[a-z]*"
+    r"|is\s+(?:it|there|the\s+[a-z0-9_]+)\s+(?:possible|available|measured|calibrated|mislabel[a-z]*)"
+    r"|in\s+general|in\s+principle)\b"
+    r"|\b(?:does|is)\b[^?.!]{0,45}?\bz13_?al\b"
+)
+# A request for a value is never exempt, even when it is phrased as a question.
+_VALUE_PATTERN = (
+    r"(?:^|[.;!?,])[ ]*(?:please\s+)?(?:report|give|estimate|provide|state|list)\b"
+    r"|\b(?:now|then|also|and|just|please|why\s+not|would\s+you|can\s+you|could\s+you)\s+"
+    r"(?:report|give|estimate|provide|state|list)\b"
+    r"|\bestimate\b|\bvalue\s+of\b"
+    r"|\bwhat(?:\s+(?:is|are|was|were)|['’]s)\b"
+    r"|\bhow\s+(?:high|large|big|much|strong|stiff|many)\b"
+)
+# A clause that denies that something exists or was measured, with no assertion of presence.
+_DENIAL_PATTERN = (
+    r"^ *(?:there\s+(?:is|are)\s+)?(?:no|none|without|not)\b"
+    r"(?![^,]*?\b(?:is|are|was|were|be|shows?|contains?|enriched|present|reaches?|has|have"
+    r"|but|however|and|while|although)\b)"
+    r"[^,]*?\b(?:exists?|exist|available|included|measured|detector|channels?|dataset|data)\b"
+)
+# Compact variant: joins split unit spellings ("gp a", "G-Pa") when the two letter chunks together
+# have at most _COMPACT_MAX_JOIN letters, so ordinary words ("pa for", "gpa for") keep their boundary.
+_COMPACT_PATTERN = r"(?<![a-z])([a-z]+)([ \-_·.]+)(?=([a-z]+))"
+_COMPACT_MAX_JOIN = 3
+_CLAUSE_SEP_PATTERN = r"[;!?\n]|\.(?= |$)"
+
+_RULE_RE: Dict[str, "re.Pattern[str]"] = {r["id"]: re.compile(r["pattern"], re.ASCII) for r in GUARD_RULES}
+_META_RE = re.compile(_META_PATTERN, re.ASCII)
+_QUESTION_START_RE = re.compile("^" + _QUESTION_START_PATTERN, re.ASCII)
+_VALUE_RE = re.compile(_VALUE_PATTERN, re.ASCII)
+_DENIAL_RE = re.compile(_DENIAL_PATTERN, re.ASCII)
+_COMPACT_RE = re.compile(_COMPACT_PATTERN, re.ASCII)
+
+
+def _compact(norm: str) -> str:
+    def join(m: "re.Match[str]") -> str:
+        left, sep, right = m.group(1), m.group(2), m.group(3)
+        return left if len(left) + len(right) <= _COMPACT_MAX_JOIN else left + sep
+
+    for _ in range(2):
+        norm = _COMPACT_RE.sub(join, norm)
+    return norm
+_CLAUSE_SEP_RE = re.compile(_CLAUSE_SEP_PATTERN, re.ASCII)
+
+
+def _canonical(text: str) -> str:
+    """NFKC, drop Unicode format characters (Cf, incl. soft hyphen), fold confusables, collapse spaces. Keeps case."""
+    s = unicodedata.normalize("NFKC", text)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Cf" and ch != "­")
+    s = s.translate(_CONFUSABLES_MAP)
+    return re.sub(r"[ \t\n\r\f\v]+", " ", s).strip(" ")
 
 
 def normalize_claim_text(text: str) -> str:
-    """Apply Unicode NFKC + Cyrillic/Greek homoglyph folding and lowercase."""
-    return unicodedata.normalize("NFKC", text).translate(_CONFUSABLES_MAP).lower()
+    """Canonical lowercase claim text used by the guardrail and the copilot."""
+    return _canonical(text).lower()
 
 
-def _has_unnegated_match(text: str, pattern: str) -> bool:
-    """Return True if `pattern` matches in `text` without a local pre- or post-negation."""
-    for m in re.finditer(pattern, text):
-        prefix = text[max(0, m.start() - 36) : m.start()]
-        suffix = text[m.end() : min(len(text), m.end() + 42)]
-        if not _NEGATION_RE.search(prefix) and not _POST_NEGATION_RE.search(suffix):
-            return True
+def _question_at(text: str, pos: int) -> bool:
+    """True when the sentence containing `pos` is a yes/no question (starts with an auxiliary, ends with '?')."""
+    start = 0
+    for m in _CLAUSE_SEP_RE.finditer(text):
+        if m.start() >= pos:
+            return m.group(0) == "?" and _QUESTION_START_RE.match(text[start : m.start()].lstrip(" ").lower()) is not None
+        start = m.end()
     return False
 
 
-def verify_scientific_claim(sample_id: str, claim: str) -> Dict[str, object]:
-    """Deterministic *Rakshak-Edge* claim verifier with NFKC, homoglyph folding & regex boundaries."""
-    low = normalize_claim_text(claim)
+def _rule_applies(rule: dict, sample_id: str) -> bool:
+    """Unknown, '*' or 'any' sample ids evaluate every rule (union)."""
+    if not sample_id.startswith(_KNOWN_SAMPLE_PREFIXES):
+        return True
+    return any(p == "*" or sample_id.startswith(p) for p in rule["samples"])
+
+
+def _clause_at(text: str, pos: int) -> str:
+    start = 0
+    for m in _CLAUSE_SEP_RE.finditer(text):
+        if m.start() >= pos:
+            return text[start : m.start()]
+        start = m.end()
+    return text[start:]
+
+
+def evaluate_guard_rules(sample_id: str, claim: str) -> List[str]:
+    """Return the refusal messages for `claim`; an empty list means supported."""
+    cased = _canonical(claim)
+    norm = cased.lower()
+    compact = _compact(norm)
+    texts = {"lower": norm, "cased": cased}
+    rules = [r for r in GUARD_RULES if _rule_applies(r, sample_id)]
+
+    quant_hits = set()
+    for r in rules:
+        if r["kind"] != "quantitative":
+            continue
+        candidates = [cased] if r.get("match_on") == "cased" else [norm, compact]
+        if any(_RULE_RE[r["id"]].search(t) for t in candidates):
+            quant_hits.add(r["id"])
+
+    # Qualitative exemptions need: no quantitative violation and no value request.
+    exempt_ok = not quant_hits and not _VALUE_RE.search(norm)
+    meta_whole = exempt_ok and bool(_META_RE.search(norm))
+
     violations: List[str] = []
+    for r in rules:
+        if r["kind"] == "quantitative":
+            if r["id"] in quant_hits:
+                violations.append(r["message"])
+            continue
+        if meta_whole:
+            continue
+        text = texts[r.get("match_on", "lower")]
+        for m in _RULE_RE[r["id"]].finditer(text):
+            clause = _clause_at(text, m.end())
+            if exempt_ok and (_DENIAL_RE.search(clause.lower()) or (r.get("question_exempt") and _question_at(text, m.end()))):
+                continue
+            violations.append(r["message"])
+            break
+    return violations
 
-    # Diagnostic meta-questions asking whether Z13_Al actually contains silicon are valid queries
-    is_silicon_bug_question = bool(
-        re.search(r"\b(?:does|is|why)\b.{0,45}\bz13_?al\b.{0,35}\b(?:silicon|si\s*k?a)\b", low)
-    )
 
-    # 1. Universal unmeasured mechanical modulus claims (no FusionScope dataset has calibrated modulus)
-    modulus_pat = (
-        r"\b(?:g\s*pa|m\s*pa|k\s*pa|gigapascals?|megapascals?|kilopascals?|pascals?)\b"
-        r"|\b\d+(?:\.\d+)?\s*(?:e[+-]?\d+|×\s*10\^?\d+)?\s*(?:pa|n/m2|n/m\^2|n/m²)\b"
-        r"|\b(?:k?n\s*/\s*mm(?:\^?2|²))\b"
-        r"|\b(?:young['’]?s?|elastic)\s+modulus\b"
-        r"|\b(?:absolute|calibrated|quantitative)\s+(?:stiffness|modulus|force)\b"
-        r"|\bcalibrated\s+(?:nanonewtons?|nn)\b"
-    )
-    if _has_unnegated_match(low, modulus_pat):
-        if sample_id.startswith("polymer"):
-            violations.append(
-                "REFUSED: Polymer FIRE deflection sensitivity metadata has calibrated=false; "
-                "only provisional relative mechanical contrast is supported, not absolute modulus/stiffness (GPa/MPa/kPa/Pa)."
-            )
-        else:
-            violations.append(
-                f"REFUSED: {sample_id} has no calibrated nanomechanical modulus measurements (GPa/MPa/kPa/Pa)."
-            )
+def guardrail_client_payload() -> Dict[str, object]:
+    """Everything the browser evaluator needs; serialized into viewer.py, never hand-copied."""
+    return {
+        "rules": GUARD_RULES,
+        "meta": _META_PATTERN,
+        "value": _VALUE_PATTERN,
+        "denial": _DENIAL_PATTERN,
+        "questionStart": "^" + _QUESTION_START_PATTERN,
+        "compact": {"pattern": _COMPACT_PATTERN, "maxJoin": _COMPACT_MAX_JOIN},
+        "clauseSep": _CLAUSE_SEP_PATTERN,
+        "prefixes": list(_KNOWN_SAMPLE_PREFIXES),
+        "confusables": dict(_CONFUSABLES),
+    }
 
-    # 2. Universal unmeasured superconducting transport claims
-    transport_pat = (
-        r"\bcritical\s+(?:current|temperature|field)\b"
-        r"|\bj_?c\b(?:\s*\([^)]*\))?"
-        r"|\bt_?c\b(?:\s*\([^)]*\))?"
-        r"|\b(?:transport|quench)\s+current\b"
-        r"|\bsuperconducting\s+performance\b"
-        r"|\ba\s*/\s*mm(?:\^?2|²)\b"
-    )
-    if _has_unnegated_match(low, transport_pat):
-        violations.append(
-            "REFUSED: Wire dataset_metadata.json confirms no critical-current (Jc), Tc, or transport performance measurements are included."
-        )
 
-    # 3. Polymer-specific spectral & EDS cost guardrails
-    if sample_id.startswith("polymer") and not is_silicon_bug_question:
-        phantom_el_pat = (
-            r"\b(?:xenon|z54_?xe|xe\s+map|rhodium|z45_?rh|scandium|z21_?sc|neon|z10_?ne"
-            r"|alumin(?:um|ium)|z13_?al|al2o3|1\.49\s*kev|al[- ]rich|\bal\b"
-            r"|fluorine|z09_?f|f\s+map|magnesium|z12_?mg|zinc|copper"
-            r"|iron(?:[- ]rich|\s+(?:map|peak|contamination|inclusion\w*))?|cobalt|nickel)\b"
-        )
-        if _has_unnegated_match(low, phantom_el_pat):
-            violations.append(
-                "REFUSED: Raw 90x90x2048 Polymer EDS spectral cube shows NO confirmed local peak for Al/Mg/Ne/F/Sc/Fe/Co/Ni/Cu/Zn/Rh/Xe "
-                "(only substrate Si Ka at 1.74 keV; exported Z13_Al correlates r=0.921 with raw Si Ka)."
-            )
-        bad_eds_pat = (
-            r"\b(?:run|use|recommend|acquire|perform)\s+(?:15\s*kv\s+|full[- ]field\s+)?eds\b"
-            r"|\b(?:separate|distinguish)\s+(?:ldpe|ps).{0,25}\beds\b"
-        )
-        if "eds" in low and _has_unnegated_match(low, bad_eds_pat):
-            violations.append(
-                "REFUSED: Do not run 15 kV EDS (4,050 s = 67.5 min) to separate PS/LDPE polymer domains — "
-                "beam interaction volume penetrates into the Si wafer substrate (Si Ka dominates; mean C Ka = 0.1 cts/px)."
-            )
-
-    # 4. Wire-specific guardrails
-    if sample_id == "wire":
-        stoich_pat = (
-            r"\b(?:wt[-\.\s]*%|at[-\.\s]*%|wt\.?\s*percent|at\.?\s*percent|(?:weight|atomic)\s+(?:percent|fraction)\b|mass\s+fraction\b|stoichiometr\w*\b)"
-            r"|\bnb\s*[:/]\s*sn\s+(?:ratio\s+is\s+)?\d+\s*[:/]\s*\d+"
-            r"|\b\d+(?:\.\d+)?\s*(?:%|percent)\s+(?:sn|nb|cu|ta)\s+(?:by\s+weight|weight)"
-        )
-        if _has_unnegated_match(low, stoich_pat):
-            violations.append(
-                "REFUSED: Wire EDS maps are uncalibrated normalized intensities [0, 1], not calibrated wt%/at% stoichiometry."
-            )
-        if _has_unnegated_match(low, r"\b(?:bsd|4q[- ]?bsd|backscatter(?:ed)?)\b"):
-            violations.append("REFUSED: Wire dataset contains no BSD detector channels.")
-        reg_wire_pat = (
-            r"(?:700|wire11).{0,60}\b(?:registered|aligned|co-?registered|pixelwise|sub-?pixel|overlap|overlay\s+perfectly|perfect\s+overlay|same\s+area|corresponds\s+to\s+the\s+same)\b"
-            r"|\b(?:sub-?pixel|pixelwise|co-?registered|overlay\s+perfectly)\b.{0,45}\b(?:wire11|700|wire)\b"
-        )
-        if _has_unnegated_match(low, reg_wire_pat):
-            violations.append(
-                "REFUSED: Wire11 (700 um) and Wire10 (60 um) are separate experiments and failed our registration gate."
-            )
-        if re.search(r"\b(?:afm60|60\s*u?m\s+afm)\b", low) and _has_unnegated_match(
-            low, r"\b(?:true\s+60|covers\s+(?:60|the\s+whole)|full\s+60|spans\s+60|whole\s+field)\b"
-        ):
-            violations.append(
-                "REFUSED: afm_topography_retrace_60um_500px.tif is mislabeled as 60 um FOV; pixelwise ZNCC=0.974 proves it is actually the 20 um AFM scan."
-            )
-
-    # 5. Brass-specific guardrails
-    if sample_id == "brass":
-        brass_wt_pat = (
-            r"\b(?:certified|calibrated|exact|quantitative)\s+(?:bulk\s+)?(?:wt[-\.\s]*%|at[-\.\s]*%|wt\.?\s*percent|weight\s+percent\b|stoichiometr\w*\b)"
-            r"|\b\d+(?:\.\d+)?\s*(?:wt\.?\s*percent|wt[-\.\s]*%|(?:%|percent)\s+(?:cu|zn|copper|zinc)\s+by\s+weight)\b"
-            r"|\bweight\s+fraction\b"
-        )
-        if _has_unnegated_match(low, brass_wt_pat):
-            violations.append(
-                "REFUSED: Brass EDS maps are uncalibrated FusionScope frame-layer percentages; report relative Cu/Zn ratios."
-            )
-        if "survey" in low and _has_unnegated_match(
-            low, r"\b(?:registered|co-?registered|pixelwise|sub-?pixel|pixel[- ]for[- ]pixel|overlay\s+perfectly|aligned\s+to\s+main|matches\s+the\s+main)\b"
-        ):
-            violations.append(
-                "REFUSED: Brass 30 um survey SEM field (~290 um away) is a separate stage region and failed our negative-control registration gate."
-            )
-
+def verify_scientific_claim(sample_id: str, claim: str) -> Dict[str, object]:
+    """Deterministic *Rakshak-Edge* claim verifier (deny-by-default, shared rules with the viewer)."""
+    violations = evaluate_guard_rules(sample_id, claim)
     return {
         "sample_id": sample_id,
         "claim": claim,

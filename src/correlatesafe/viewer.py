@@ -46,6 +46,96 @@ def _img_data_uri(path: Path, max_width: int = 1600, quality: int = 86) -> str:
         return f"data:image/jpeg;base64,{b64}"
 
 
+_GUARDRAIL_JS_TEMPLATE = r'''// --- GUARDRAIL-EVAL-START (generated from attribution.GUARD_RULES; the same rules run in Python) ---
+const GUARD = __GUARD_DATA__;
+const GRD_CONF = new Map(Object.entries(GUARD.confusables));
+function grdCanonical(raw) {
+  let s = String(raw).normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/­/g, '');
+  s = Array.from(s).map(c => (GRD_CONF.has(c) ? GRD_CONF.get(c) : c)).join('');
+  return s.replace(/[ \t\n\r\f\v]+/g, ' ').replace(/^ | $/g, '');
+}
+function grdCompact(norm) {
+  const re = new RegExp(GUARD.compact.pattern, 'g');
+  const join = (m, left, sep, right) => (left.length + right.length <= GUARD.compact.maxJoin ? left : left + sep);
+  let out = norm;
+  for (let i = 0; i < 2; i++) out = out.replace(re, join);
+  return out;
+}
+function grdClauseAt(text, pos) {
+  const re = new RegExp(GUARD.clauseSep, 'g');
+  let start = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index >= pos) return text.slice(start, m.index);
+    start = m.index + m[0].length;
+    if (m[0].length === 0) re.lastIndex++;
+  }
+  return text.slice(start);
+}
+// Mirrors _question_at() in attribution.py: the sentence holding pos is a yes/no question.
+function grdQuestionAt(text, pos) {
+  const re = new RegExp(GUARD.clauseSep, 'g');
+  const startRe = new RegExp(GUARD.questionStart);
+  let start = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index >= pos) return m[0] === '?' && startRe.test(text.slice(start, m.index).replace(/^ +/, '').toLowerCase());
+    start = m.index + m[0].length;
+    if (m[0].length === 0) re.lastIndex++;
+  }
+  return false;
+}
+function grdRuleApplies(rule, sid) {
+  const known = GUARD.prefixes.some(p => sid.startsWith(p));
+  if (!known) return true;
+  return rule.samples.some(p => p === '*' || sid.startsWith(p));
+}
+// Returns the list of refusal messages (empty = supported). Mirrors evaluate_guard_rules() in attribution.py.
+function checkClientGuardrail(sid, q) {
+  const cased = grdCanonical(q);
+  const norm = cased.toLowerCase();
+  const compact = grdCompact(norm);
+  const texts = {lower: norm, cased: cased};
+  const rules = GUARD.rules.filter(r => grdRuleApplies(r, sid));
+  const quantHits = new Set();
+  for (const r of rules) {
+    if (r.kind !== 'quantitative') continue;
+    const cand = r.match_on === 'cased' ? [cased] : [norm, compact];
+    if (cand.some(t => new RegExp(r.pattern).test(t))) quantHits.add(r.id);
+  }
+  const exemptOk = quantHits.size === 0 && !new RegExp(GUARD.value).test(norm);
+  const metaWhole = exemptOk && new RegExp(GUARD.meta).test(norm);
+  const denial = new RegExp(GUARD.denial);
+  const out = [];
+  for (const r of rules) {
+    if (r.kind === 'quantitative') {
+      if (quantHits.has(r.id)) out.push(r.message);
+      continue;
+    }
+    if (metaWhole) continue;
+    const text = texts[r.match_on || 'lower'];
+    const re = new RegExp(r.pattern, 'g');
+    let m, hit = false;
+    while ((m = re.exec(text)) !== null) {
+      const clause = grdClauseAt(text, m.index + m[0].length);
+      const questionOk = !!r.question_exempt && grdQuestionAt(text, m.index + m[0].length);
+      if (!(exemptOk && (denial.test(clause.toLowerCase()) || questionOk))) { hit = true; break; }
+      if (m[0].length === 0) re.lastIndex++;
+    }
+    if (hit) out.push(r.message);
+  }
+  return out;
+}
+// --- GUARDRAIL-EVAL-END ---
+'''
+
+
+def _guardrail_client_js() -> str:
+    """Browser guardrail evaluator, generated from the single-source rules in attribution.py."""
+    from .attribution import guardrail_client_payload
+
+    payload = json.dumps(guardrail_client_payload(), ensure_ascii=True, allow_nan=False)
+    return _GUARDRAIL_JS_TEMPLATE.replace("__GUARD_DATA__", payload)
+
+
 def build_interactive_explorer(
     summary: Dict[str, Any],
     figure_paths: Dict[str, Path],
@@ -59,6 +149,7 @@ def build_interactive_explorer(
     data_json = json.dumps(sanitize_for_strict_json(summary), allow_nan=False)
     assets_json = json.dumps(assets_uri, allow_nan=False)
 
+    guard_js = _guardrail_client_js()
     page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -130,11 +221,11 @@ def build_interactive_explorer(
 
 <div class="container">
   <div class="kpi-grid">
-    <div class="kpi"><div class="val">5/5 Accept · 2/2 Refuse</div><div class="lbl">Cross-modal alignment + LOQO-CV slow-scan drift (SEM-SE-referenced check on Fine &amp; Broad)</div></div>
-    <div class="kpi"><div class="val">2 Data Bugs + 2 Stage Offsets</div><div class="lbl">Polymer Z13_Al=Si (r=0.921) · Wire AFM60=20&mu;m · Brass 2.18&mu;m · Polymer 4.72/5.29&mu;m</div></div>
-    <div class="kpi"><div class="val">2.7&times;&ndash;3.7&times; Pure-BSD Unc.</div><div class="lbl">Zero-AFM BSD uncertainty flags OOS AFM error (n=3 BSD samples); honest CV limits</div></div>
-    <div class="kpi"><div class="val">92% / 69% / 69% / 54%</div><div class="lbl">Beats Random &amp; Grid across all 4 samples (2.5&times; nom.&ndash;4.45&times;); level/ahead of SE-only (CIs shown)</div></div>
-    <div class="kpi"><div class="val">MCP Server + Valency</div><div class="lbl">7 validated JSON-RPC tools · hardened NFKC guardrail · 21 Valency citations (20 unique works)</div></div>
+    <div class="kpi"><div class="val" id="kpi1-val"></div><div class="lbl">Cross-modal alignment gates (accepted / refused) + nested LOQO-CV slow-scan drift</div></div>
+    <div class="kpi"><div class="val" id="kpi2-val"></div><div class="lbl" id="kpi2-lbl"></div></div>
+    <div class="kpi"><div class="val" id="kpi3-val"></div><div class="lbl" id="kpi3-lbl"></div></div>
+    <div class="kpi"><div class="val" id="kpi4-val"></div><div class="lbl" id="kpi4-lbl"></div></div>
+    <div class="kpi"><div class="val">MCP Server + Valency</div><div class="lbl" id="kpi5-lbl"></div></div>
   </div>
 
   <div class="tabs">
@@ -154,9 +245,9 @@ def build_interactive_explorer(
       <div class="row">
         <label>Specimen:</label>
         <select id="swipe-sel" onchange="updateSwipe()">
-          <option value="brass">Brass — Shipped Manual AFM vs. CorrelateSafe (+2.18 &mu;m, R&sup2;: 0.016 &rarr; 0.396)</option>
-          <option value="polymer">Polymer Fine — Nominal Box vs. CorrelateSafe Non-Rigid FIRE (+4.72 &mu;m + up to 737nm creep fix, ZNCC 0.63 &rarr; 0.86)</option>
-          <option value="wire">Nb3Sn Wire 60 &mu;m Zoom — Nominal vs. CorrelateSafe SE+Nb EDS (+1.64 &mu;m, PSR=14.1)</option>
+          <option id="opt-swipe-brass" value="brass"></option>
+          <option id="opt-swipe-polymer" value="polymer"></option>
+          <option id="opt-swipe-wire" value="wire"></option>
         </select>
         <label>Swipe:</label>
         <input id="swipe-range" type="range" min="0" max="100" value="50" oninput="moveSwipe(this.value)" style="width:210px" />
@@ -172,8 +263,10 @@ def build_interactive_explorer(
         </div>
         <div>
           <div id="aln-table"></div>
-          <h3>Leave-One-Quadrant-Out (LOQO-CV) Non-Rigid Slow-Scan AFM Drift</h3>
+          <h3>Nested Leave-One-Quadrant-Out (LOQO-CV) Non-Rigid Slow-Scan AFM Drift (gate uses out-of-fold numbers only)</h3>
           <div id="drift-table"></div>
+          <h3>SEM-Referenced Drift Check (both placements, nested gate)</h3>
+          <div id="sem-table"></div>
           <div id="aln-anomalies"></div>
         </div>
       </div>
@@ -236,10 +329,10 @@ def build_interactive_explorer(
       <h2>Live "Measure Here Next" Planner + Interactive Scan Budget-vs-Time Slider</h2>
       <div class="row">
         <select id="plan-sel" onchange="onPlanSampleChange()">
-          <option value="brass">Brass (27.9 &mu;m FOV · 16.7 min AFM)</option>
-          <option value="polymer_fine">Polymer Fine (40.0 &mu;m FOV · 33.3 min FIRE)</option>
-          <option value="polymer_broad">Polymer Broad (34.1 &mu;m FOV · 33.3 min FIRE)</option>
-          <option value="wire">Nb3Sn Wire (60.0 &mu;m FOV · no BSD)</option>
+          <option id="opt-plan-brass" value="brass"></option>
+          <option id="opt-plan-polymer_fine" value="polymer_fine"></option>
+          <option id="opt-plan-polymer_broad" value="polymer_broad"></option>
+          <option id="opt-plan-wire" value="wire"></option>
         </select>
         <input id="plan-query" type="text" style="flex:1;min-width:260px" value="Find Cu-rich regions with notable surface relief and recommend where to measure roughness" />
         <button class="btn" onclick="runLiveQuery()">Recommend Targets</button>
@@ -247,7 +340,7 @@ def build_interactive_explorer(
       <div class="row">
         <label>Scan Budget:</label>
         <input id="budget-slider" type="range" min="5" max="50" step="5" value="20" oninput="runLiveQuery()" style="width:200px" />
-        <span id="budget-lbl" style="color:var(--ok);font-weight:700">20% (13 / 64 tiles)</span>
+        <span id="budget-lbl" style="color:var(--ok);font-weight:700">&mdash;</span>
         <span style="font-size:0.82rem;color:var(--muted)">Try:</span>
         <button class="tab" onclick="setPreset('brass','Find Cu-rich regions with notable surface relief and recommend where to measure roughness')">Brass Cu+Relief</button>
         <button class="tab" onclick="setPreset('polymer_fine','Find soft LDPE domains with high mechanical contrast')">Polymer LDPE</button>
@@ -267,8 +360,9 @@ def build_interactive_explorer(
           <div id="plan-cites"></div>
         </div>
       </div>
-      <h3>Full Modality Ablation &amp; Real Instrument Time-to-Discovery (1,000-Resample Bootstrap 95% CIs)</h3>
+      <h3>Full Modality Ablation &amp; Real Instrument Time-to-Discovery (<span id="boot-hdr"></span>)</h3>
       <div id="budget-table"></div>
+      <div id="budget-explain"></div>
       <img class="fig" src="{figs_uri.get('fig4', '')}" alt="Active planner" />
     </div>
   </div>
@@ -280,9 +374,9 @@ def build_interactive_explorer(
       <div class="row">
         <label>Specimen:</label>
         <select id="s3d-sample" onchange="render3D()">
-          <option value="polymer_fine">Polymer Fine (drift-fixed: Mid-band r=0.93 Saved / 0.72 FC)</option>
-          <option value="brass">Brass (2.18 &mu;m aligned: Mid-band r=0.82 Saved / 0.78 FC)</option>
-          <option value="polymer_broad">Polymer Broad (drift-fixed: Mid-band r=0.75 Saved / 0.60 FC)</option>
+          <option id="opt-s3d-polymer_fine" value="polymer_fine"></option>
+          <option id="opt-s3d-brass" value="brass"></option>
+          <option id="opt-s3d-polymer_broad" value="polymer_broad"></option>
         </select>
         <label>Azimuth:</label>
         <input id="s3d-az" type="range" min="-75" max="75" value="32" oninput="render3D()" style="width:130px" />
@@ -298,7 +392,7 @@ def build_interactive_explorer(
         </div>
         <div>
           <canvas id="c3d-bsd" class="fullc" width="600" height="390"></canvas>
-          <div style="font-size:0.8rem;color:var(--muted);margin-top:4px;text-align:center">4Q-BSD Frankot&ndash;Chellappa 3D Height colored by Zero-Leakage BSD Uncertainty (red = high error risk)</div>
+          <div style="font-size:0.8rem;color:var(--muted);margin-top:4px;text-align:center">4Q-BSD Frankot&ndash;Chellappa 3D Height colored by Pure-BSD Uncertainty (red = high error risk)</div>
         </div>
       </div>
       <h3>4Q-BSD Frequency-Band &amp; Physical Error-Budget Summary</h3>
@@ -358,6 +452,57 @@ function moveSwipe(val) {{
   document.getElementById('swipe-line').style.left = val + '%';
 }}
 
+function setTxt(id, txt) {{
+  const el = document.getElementById(id);
+  if (el) el.textContent = txt;
+}}
+function renderDataLabels() {{
+  const al = DATA.alignments || [];
+  const acc = al.filter(a => a.accepted);
+  const bsd = DATA.bsd_audit || {{}};
+  const bsdIds = Object.keys(bsd).filter(s => bsd[s].has_bsd);
+  const enr = bsdIds.map(s => (bsd[s].error_budget || {{}}).bsd_only_uncertainty_enrichment_x).filter(x => x != null);
+  const specs = DATA.spectral_audits || {{}};
+  const nBugs = Object.values(specs).reduce((n, rep) => n + (rep.export_audits || []).filter(e => e.verdict === 'EXPORT_LABEL_MISMATCH').length, 0);
+  const z13 = ((specs.polymer_fine || {{}}).export_audits || []).find(e => e.channel_name === 'eds_element_map_Z13_Al');
+  const bud = Object.entries(DATA.budget_curves || {{}});
+  const ratios = bud.map(([s, b]) => {{
+    const g = ((b.ablation_at_20pct || {{}}).uniform_grid || {{}}).norm_recall_20pct;
+    return g ? b.norm_recall_at_20pct / g : null;
+  }}).filter(x => x != null);
+  const nCites = Object.values(DATA.plans || {{}}).reduce((n, p) => n + (p.literature_citations || []).length, 0);
+  const aOf = (sid) => acc.find(a => a.sample_id === sid) || {{}};
+
+  setTxt('kpi1-val', `${{acc.length}} Accept · ${{al.length - acc.length}} Refuse`);
+  setTxt('kpi2-val', `${{nBugs}} EDS export label bug${{nBugs === 1 ? '' : 's'}} + stage offsets`);
+  const z13txt = z13 ? `Polymer Z13_Al best matches ${{z13.best_matching_element}} (r=${{Number(z13.best_corr).toFixed(2)}})` : 'Z13_Al check unavailable';
+  setTxt('kpi2-lbl', `${{z13txt}} · stage offsets: ` + acc.map(a => `${{a.sample_id}} ${{a.shift_total_um}} µm`).join(' · '));
+  setTxt('kpi3-val', enr.length ? `${{Math.min(...enr).toFixed(1)}}×–${{Math.max(...enr).toFixed(1)}}× Pure-BSD Unc.` : '&mdash;');
+  setTxt('kpi3-lbl', `Zero-AFM BSD uncertainty enrichment (top-20% vs bottom-20% error), n=${{bsdIds.length}} BSD samples; in-sample, see BSD table for cross-fit limits`);
+  setTxt('kpi4-val', bud.map(([s, b]) => `${{(b.norm_recall_at_20pct * 100).toFixed(0)}}%`).join(' / '));
+  setTxt('kpi4-lbl', ratios.length ? `NormRecall at 20% budget vs uniform grid ${{Math.min(...ratios).toFixed(2)}}×–${{Math.max(...ratios).toFixed(2)}}×; block-bootstrap CIs in planner tab` : '');
+  setTxt('kpi5-lbl', `JSON-RPC tools · NFKC guardrail · ${{nCites}} Valency citations in planner outputs`);
+
+  setTxt('opt-swipe-brass', `Brass — Shipped Manual AFM vs. CorrelateSafe (+${{aOf('brass').shift_total_um}} µm, in-sample slope R² ${{(bsd.brass || {{}}).slope_r2_nominal_trace}} → ${{(bsd.brass || {{}}).slope_r2_aligned_trace}})`);
+  setTxt('opt-swipe-polymer', `Polymer Fine — Nominal Box vs. CorrelateSafe Non-Rigid FIRE (+${{aOf('polymer_fine').shift_total_um}} µm, score ${{aOf('polymer_fine').score_nominal}} → ${{aOf('polymer_fine').score_aligned}})`);
+  setTxt('opt-swipe-wire', `Nb3Sn Wire 60 µm Zoom — Nominal vs. CorrelateSafe SE+Nb EDS (+${{aOf('wire').shift_total_um}} µm, PSR=${{aOf('wire').psr}})`);
+
+  const names = {{brass: 'Brass', polymer_fine: 'Polymer Fine', polymer_broad: 'Polymer Broad', wire: 'Nb3Sn Wire'}};
+  for (const sid of Object.keys(names)) {{
+    const sp = (DATA.specimens || {{}})[sid] || {{}};
+    const dr = (DATA.nonrigid_drift || {{}})[sid];
+    const fov = sp.width_um != null ? `${{Number(sp.width_um).toFixed(1)}} µm FOV` : '';
+    const scan = dr && dr.scan_duration_min != null ? ` · ${{Number(dr.scan_duration_min).toFixed(1)}} min ${{sid === 'polymer_fine' ? 'FIRE' : 'AFM'}}` : '';
+    const noBsd = bsd[sid] && bsd[sid].has_bsd ? '' : ' · no BSD';
+    setTxt('opt-plan-' + sid, `${{names[sid]}} (${{fov}}${{scan}}${{noBsd}})`);
+    const fb = ((bsd[sid] || {{}}).frequency_bands || {{}}).mid_band || {{}};
+    setTxt('opt-s3d-' + sid, `${{names[sid]}} (aligned shift ${{aOf(sid).shift_total_um}} µm · Mid-band r=${{fb.saved_corr_r}} Saved / ${{fb.fc_corr_r}} FC)`);
+  }}
+
+  const prim = ((bud[0] || [])[1] || {{}}).bootstrap_scheme?.primary || {{}};
+  setTxt('boot-hdr', `${{prim.n_resamples}}-resample ${{String(prim.block_tiles || '').replace('x', '×')}} spatial block bootstrap 95% CIs`);
+}}
+
 function renderAlignments() {{
   let html = '<table><tr><th>Sample</th><th>Pair</th><th>Gate</th><th>Shift</th><th>Score (Nom &rarr; Aln)</th><th>PSR</th></tr>';
   const anomalies = [];
@@ -372,18 +517,43 @@ function renderAlignments() {{
   document.getElementById('aln-table').innerHTML = html;
   document.getElementById('aln-anomalies').innerHTML = anomalies.join('');
 
-  let dhtml = '<table><tr><th>Specimen</th><th>Model</th><th>Gate</th><th>Held-Out ZNCC</th><th>Out-of-Sample Err</th><th>Peak Drift</th></tr>';
+  const fmt = (x, d = 4) => (x == null || Number.isNaN(x) ? '&mdash;' : Number(x).toFixed(d));
+  const pillOf = (ok) => (ok ? '<span class="pill ok">ACCEPTED</span>' : '<span class="pill bad">REJECTED</span>');
+  let dhtml = '<table><tr><th>Specimen</th><th>Channel</th><th>Nested gate</th><th>Nested held-out ZNCC (rigid &rarr; selected)</th><th>Quadrants improved</th><th>Failing folds</th><th>Selected model</th><th>Peak drift</th></tr>';
   for (const sid of ['brass', 'polymer_fine', 'polymer_broad']) {{
     const d = (DATA.nonrigid_drift || {{}})[sid];
     if (!d) continue;
+    const nc = d.nested_cv || {{}};
+    const nFolds = (nc.folds || []).length;
+    const failing = (d.failing_folds || []).length ? d.failing_folds.join(', ') : 'none';
     const pill = d.non_rigid_accepted ? '<span class="pill ok">NON-RIGID</span>' : '<span class="pill warn">KEEP RIGID</span>';
-    dhtml += `<tr><td><b>${{sid}}</b></td><td><code>${{d.selected_model}}</code></td><td>${{pill}}</td>` +
-      `<td>${{d.rigid_loqo_zncc}} &rarr; <b>${{d.selected_loqo_zncc}}</b></td>` +
-      `<td>${{d.rigid_loqo_mean_err_nm}} &rarr; <b>${{d.selected_loqo_mean_err_nm}} nm</b></td>` +
-      `<td>${{d.max_drift_nm}} nm</td></tr>`;
+    dhtml += `<tr><td><b>${{sid}}</b></td><td><code>${{d.channel_used}}</code></td><td>${{pill}}</td>` +
+      `<td>${{fmt(nc.rigid_zncc)}} &rarr; <b>${{fmt(nc.selected_zncc)}}</b></td>` +
+      `<td>${{nc.quadrants_improved ?? '&mdash;'}}/${{nFolds}}</td><td>${{failing}}</td>` +
+      `<td><code>${{d.selected_model}}</code></td><td>${{d.max_drift_nm}} nm</td></tr>`;
   }}
   dhtml += '</table>';
+  dhtml += '<div style="font-size:0.78rem;color:var(--muted);margin-top:4px">Optimistic non-nested ZNCC (in-sample model selection, shown for transparency only, not used for the gate): ' +
+    ['brass', 'polymer_fine', 'polymer_broad'].filter(sid => (DATA.nonrigid_drift || {{}})[sid])
+      .map(sid => `${{sid}} ${{fmt((DATA.nonrigid_drift[sid].optimistic_selected_loqo_zncc))}}`).join(' · ') + '</div>';
   document.getElementById('drift-table').innerHTML = dhtml;
+
+  let shtml = '<table><tr><th>Specimen</th><th>SEM reference / placement</th><th>Nested rigid &rarr; selected ZNCC</th><th>Failing folds</th><th>SEM check</th></tr>';
+  for (const sid of ['polymer_fine', 'polymer_broad']) {{
+    const chk = ((DATA.nonrigid_drift || {{}})[sid] || {{}}).independent_sem_check;
+    if (!chk) continue;
+    for (const key of ['sem_check_multichannel_placement', 'sem_check_se_only_placement']) {{
+      const c = chk[key];
+      if (!c) continue;
+      const lbl = c.placement === 'multichannel_vote' ? 'multi-channel vote (includes BSD channels)' : 'SE gradient only (BSD-free)';
+      const failing = (c.failing_folds || []).length ? c.failing_folds.join(', ') : 'none';
+      shtml += `<tr><td><b>${{sid}}</b></td><td>${{c.reference_channel}} &middot; ${{lbl}}</td>` +
+        `<td>${{fmt(c.nested_rigid_zncc)}} &rarr; <b>${{fmt(c.nested_selected_zncc)}}</b></td>` +
+        `<td>${{failing}} (of ${{(c.per_fold || []).length}})</td><td>${{pillOf(c.accepted)}}</td></tr>`;
+    }}
+  }}
+  shtml += '</table>';
+  document.getElementById('sem-table').innerHTML = shtml;
 }}
 
 // --- TAB 2: CLICK-TO-INSPECT RAW EDS ---
@@ -501,11 +671,16 @@ function renderSpectral() {{
     for (const al of rep.alerts) alerts += `<div class="alert"><b>${{sid}}:</b> ${{al}}</div>`;
     const rtStr = rep.real_time_s != null ? `${{rep.real_time_s}} s` : 'N/A';
     html += `<h3>${{sid}} &mdash; Raw ${{rep.cube_shape.join('&times;')}} Cube (${{rep.total_counts.toLocaleString()}} cts, ${{rtStr}})</h3>`;
-    html += '<table><tr><th>Line</th><th>Energy (keV)</th><th>Net Counts</th><th>Peak/BG</th><th>Status</th></tr>';
+    const conf = (rep.confirmed_elements || []).join(', ') || 'none';
+    const trc = (rep.trace_elements || []).join(', ') || 'none';
+    html += `<div style="font-size:0.84rem">Fit-CONFIRMED elements: <b>${{conf}}</b> &middot; TRACE only (not confirmed): <b>${{trc}}</b></div>`;
+    html += '<table><tr><th>Line</th><th>Energy (keV)</th><th>Fit net &plusmn; &sigma;</th><th>Fit significance</th><th>Peak/BG</th><th>Fit status</th><th>Legacy window status</th></tr>';
     for (const l of rep.lines) {{
       const cls = (l.status === 'CONFIRMED' || l.status === 'CONFIRMED_OVERLAPPED') ? 'ok' : (l.status === 'TRACE_LOCALIZED' ? 'warn' : 'bad');
+      const fcls = l.fit_status === 'CONFIRMED' ? 'ok' : (l.fit_status === 'TRACE' ? 'warn' : 'bad');
       const eKev = l.energy_kev != null ? l.energy_kev : (l.energy_eV != null ? (l.energy_eV / 1000).toFixed(3) : '&mdash;');
-      html += `<tr><td><b>${{l.line_id}}</b></td><td>${{eKev}}</td><td>${{l.net_counts.toLocaleString()}}</td><td>${{l.peak_to_bg}}&times;</td><td><span class="pill ${{cls}}">${{l.status}}</span></td></tr>`;
+      const fitNet = l.fit_net_counts != null ? `${{Number(l.fit_net_counts).toLocaleString()}} &plusmn; ${{l.fit_sigma}}` : '&mdash;';
+      html += `<tr><td><b>${{l.line_id}}</b></td><td>${{eKev}}</td><td>${{fitNet}}</td><td>${{l.fit_significance ?? '&mdash;'}} &sigma;</td><td>${{l.peak_to_bg}}&times;</td><td><span class="pill ${{fcls}}">${{l.fit_status || '&mdash;'}}</span></td><td><span class="pill ${{cls}}">${{l.status}}</span></td></tr>`;
     }}
     html += '</table>';
   }}
@@ -552,39 +727,7 @@ function setPreset(sid, q) {{
   document.getElementById('plan-query').value = q;
   runLiveQuery();
 }}
-function checkClientGuardrail(sid, q) {{
-  const low = q.normalize('NFKC').toLowerCase(), v = [];
-  const isImp = /(impossible|why\\s+(?:not|can't|cannot)|no\\s+(?:gpa|bsd|critical)|not\\s+wt%)/.test(low);
-  const isSiBugQ = /(?:does|is|why).{0,45}z13_?al.{0,35}(?:silicon|si\\s*k?a)/.test(low);
-  if (!isImp && /(\\bgpa\\b|\\bmpa\\b|\\bkpa\\b|gigapascal|megapascal|kilopascal|k?n\\/mm[\\^2²]?|young['’]?s?\\s+modulus|\\d+(?:\\.\\d+)?\\s*(?:e[+-]?\\d+)?\\s*pa\\b|absolute\\s+(?:stiffness|modulus)|calibrated\\s+(?:modulus|stiffness))/.test(low)) {{
-    v.push('REFUSED: No calibrated mechanical modulus (GPa/MPa/kPa/Pa) is available; Polymer FIRE has calibrated=false (provisional relative contrast only).');
-  }}
-  if (sid.startsWith('polymer') && !isSiBugQ) {{
-    if (/(\\baluminum\\b|\\baluminium\\b|\\bz13_al\\b|\\bal2o3\\b|1\\.49\\s*kev|al[- ]rich|\\bal\\b|\\bxenon\\b|\\bz54_xe\\b|\\brhodium\\b|\\bscandium\\b|\\bfluorine\\b|\\bz09_f\\b|\\bneon\\b|\\bmagnesium\\b|\\biron(?:[- ]rich)?\\b)/.test(low)) {{
-      v.push('REFUSED: Raw Polymer EDS cube confirms only Si Ka (1.74 keV); Al Ka has no local peak and Z13_Al correlates r=0.921 with raw Si Ka.');
-    }}
-  }}
-  if (sid === 'wire') {{
-    if (/(critical\\s+current|\\bj_?c\\b|\\bt_?c\\b|transport\\s+current|a\\/mm[\\^2²]?)/.test(low) && !/(no\\s+critical|not\\s+critical)/.test(low)) {{
-      v.push('REFUSED: Wire dataset has no critical-current / transport performance data.');
-    }}
-    if (/(wt[-\\.\\s]*%|at[-\\.\\s]*%|weight\\s+(?:percent|fraction)|atomic\\s+(?:percent|fraction)|stoichiometr|nb\\s*[:\\/]\\s*sn)/.test(low) && !/(not\\s+wt%|not\\s+calibrated)/.test(low)) {{
-      v.push('REFUSED: Wire EDS maps are uncalibrated normalized intensities, not wt%/at% stoichiometry.');
-    }}
-    if (/(\\bbsd\\b|backscatter)/.test(low) && !/(no\\s+bsd|without\\s+bsd)/.test(low)) {{
-      v.push('REFUSED: Wire dataset has no BSD detector.');
-    }}
-  }}
-  if (sid === 'brass') {{
-    if (/((?:certified|calibrated|exact)\\s+(?:bulk\\s+)?(?:wt[-\\.\\s]*%|weight\\s+percent)|\\d+(?:\\.\\d+)?\\s*(?:wt\\.?\\s*percent|%|percent)\\s*(?:cu|zn|copper|zinc)?\\s*(?:by\\s+weight)?)/.test(low) && /(wt|weight)/.test(low)) {{
-      v.push('REFUSED: Brass EDS maps are uncalibrated frame-layer percentages; report relative Cu/Zn ratios.');
-    }}
-    if (/survey/.test(low) && /(registered|co-?registered|pixelwise|pixel[- ]for[- ]pixel|overlay\\s+perfectly)/.test(low)) {{
-      v.push('REFUSED: Brass 30 um survey field (~290 um away) failed our negative-control registration gate.');
-    }}
-  }}
-  return v;
-}}
+{guard_js}
 function scoreTilesLive(sid, q) {{
   const low = q.toLowerCase();
   const w = {{relief: 0.35, comp: 0.35, mech: 0.15, dis: 0.15, cu: 0, zn: 0, nb: 0, ta: 0}};
@@ -610,8 +753,9 @@ function runLiveQuery() {{
   const sid = document.getElementById('plan-sel').value;
   const q = document.getElementById('plan-query').value;
   const pct = parseInt(document.getElementById('budget-slider').value, 10);
-  const kTiles = Math.max(1, Math.round(64 * pct / 100));
-  document.getElementById('budget-lbl').textContent = `${{pct}}% (${{kTiles}} / 64 tiles)`;
+  const nTiles = Math.max(1, ((DATA.tile_tables || {{}})[sid] || []).length);
+  const kTiles = Math.max(1, Math.round(nTiles * pct / 100));
+  document.getElementById('budget-lbl').textContent = `${{pct}}% (${{kTiles}} / ${{nTiles}} tiles)`;
 
   const b = DATA.budget_curves[sid];
   const tm = b.acquisition_time_model || {{}};
@@ -676,7 +820,7 @@ function runLiveQuery() {{
 }}
 
 function renderBudgets() {{
-  let html = '<table><tr><th>Specimen</th><th>Grid</th><th>SE-Only</th><th>BSD-Only</th><th>CorrelateSafe [95% CI]</th><th>Boot Win/Tie</th><th>Time @ 20%</th><th>Speedup</th><th>Total Saved</th></tr>';
+  let html = '<table><tr><th>Specimen</th><th>Grid</th><th>SE-Only</th><th>BSD-Only</th><th>CorrelateSafe [95% block CI]</th><th>Block-boot. win / tie / loss vs SE-only</th><th>Time @ 20%</th><th>Speedup</th><th>Total Saved</th></tr>';
   for (const [sid, b] of Object.entries(DATA.budget_curves)) {{
     const ab = b.ablation_at_20pct || {{}};
     const tm = b.acquisition_time_model || {{}};
@@ -684,12 +828,18 @@ function renderBudgets() {{
     html += `<tr><td><b>${{sid}}</b></td><td>${{f(ab.uniform_grid?.norm_recall_20pct)}}</td>` +
       `<td>${{f(ab.se_only?.norm_recall_20pct)}}</td><td>${{f(ab.bsd_only?.norm_recall_20pct)}}</td>` +
       `<td><b>${{(b.norm_recall_at_20pct*100).toFixed(1)}}%</b> [${{(b.ci95_correlatesafe_20pct[0]*100).toFixed(0)}}%&ndash;${{(b.ci95_correlatesafe_20pct[1]*100).toFixed(0)}}%]</td>` +
-      `<td><span class="pill ok">${{(b.boot_win_or_tie_rate_vs_se*100).toFixed(1)}}%</span></td>` +
+      `<td><span class="pill ok">${{f(b.boot_p_win_vs_se)}}</span> / ${{f(b.boot_p_tie_vs_se)}} / ${{f(b.boot_p_loss_vs_se)}}</td>` +
       `<td>${{tm.correlatesafe_20pct_min}} min</td><td><b>${{tm.speedup_vs_random_x}}&times;</b></td>` +
       `<td><b>${{tm.total_time_saved_vs_blind_workflow_min}} min</b></td></tr>`;
   }}
   html += '</table>';
   document.getElementById('budget-table').innerHTML = html;
+  let ex = '';
+  for (const [sid, b] of Object.entries(DATA.budget_curves)) {{
+    const w = b.where_bsd_adds_value || {{}};
+    if (w.explanation) ex += `<div class="alert"><b>${{sid}}:</b> ${{w.explanation}}</div>`;
+  }}
+  document.getElementById('budget-explain').innerHTML = ex;
 }}
 
 // --- TAB 5: INTERACTIVE 3D SURFACE VIEWER + BSD ERROR BUDGET ---
@@ -776,10 +926,10 @@ function render3D() {{
 }}
 
 function renderBSD() {{
-  let html = '<table><tr><th>Specimen</th><th>Slope R&sup2; (Nom &rarr; Aln)</th><th>Fine FC r</th><th>Mid-Band FC / Saved r</th><th>Out-of-Sample RMSE (nm)</th><th>Mid Hyst. Floor</th><th>BSD Unc. Enrichment</th><th>Half-Image CV</th></tr>';
+  let html = '<table><tr><th>Specimen</th><th>Slope R&sup2; in-sample aligned (Nom &rarr; Aln)</th><th>Slope R&sup2; cross-fit (held-out)</th><th>Fine FC r</th><th>Mid-Band FC / Saved r</th><th>Out-of-Sample RMSE (nm)</th><th>AFM hysteresis floor (per-trace floor, RMS/&radic;2)</th><th>BSD Unc. Enrichment</th><th>Half-Image CV (partial cross-fit)</th></tr>';
   for (const [sid, r] of Object.entries(DATA.bsd_audit)) {{
     if (!r.has_bsd) {{
-      html += `<tr><td><b>${{sid}}</b></td><td colspan="7">N/A &mdash; ${{r.honest_verdict}}</td></tr>`;
+      html += `<tr><td><b>${{sid}}</b></td><td colspan="8">N/A &mdash; ${{r.honest_verdict}}</td></tr>`;
     }} else {{
       const fb = r.frequency_bands || {{}};
       const eb = r.error_budget || {{}};
@@ -787,10 +937,11 @@ function renderBSD() {{
       const bMid = fb["mid_band"] || {{}};
       html += `<tr><td><b>${{sid}}</b></td>` +
         `<td>${{r.slope_r2_nominal_trace}} &rarr; <b>${{r.slope_r2_aligned_trace}}</b></td>` +
+        `<td><b>${{r.slope_r2_crossfit_trace ?? '&mdash;'}}</b></td>` +
         `<td>${{bFine.fc_corr_r ?? '&mdash;'}}</td>` +
         `<td><b>${{bMid.fc_corr_r ?? '&mdash;'}}</b> / <b>${{bMid.saved_corr_r ?? '&mdash;'}}</b></td>` +
         `<td>${{r.albedo_fc_height_rmse_nm ?? '&mdash;'}} / ${{r.saved_bsd_height_rmse_nm ?? '&mdash;'}}</td>` +
-        `<td>${{bMid.afm_hysteresis_rmse_nm ?? r.afm_hysteresis_rmse_nm}} nm</td>` +
+        `<td>${{r.afm_hysteresis_floor_rmse_nm ?? '&mdash;'}} nm</td>` +
         `<td><span class="pill ok">${{eb.bsd_only_uncertainty_enrichment_x}}&times;</span> (${{eb.bsd_only_uncertainty_top20_err_nm}} vs ${{eb.bsd_only_uncertainty_bot20_err_nm}} nm)</td>` +
         `<td>[${{r.half_image_cv_min}}, ${{r.half_image_cv_max}}]</td></tr>`;
     }}
@@ -840,6 +991,8 @@ renderAttribution();
 renderBudgets();
 renderBSD();
 renderMicro();
+renderDataLabels();
+runLiveQuery();
 renderBenchmark();
 </script>
 </body>
